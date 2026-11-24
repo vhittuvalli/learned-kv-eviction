@@ -24,6 +24,26 @@ def tracking_for(policy, cache, force=False):
     return nullcontext()
 
 
+def prefill_surprisal(logits, ids, chunk=512):
+    """How surprised the model was by each token: -log P(token | everything before it).
+
+    logits: (1, n, vocab) from reading ids (1, n). The first token has no
+    prediction, so it gets 0. Computed in chunks: the full log-softmax over a
+    150k-word vocabulary for 8k tokens would need several GB.
+    """
+    n = ids.shape[1]
+    out = torch.zeros(n)
+    for s in range(0, n - 1, chunk):
+        e = min(s + chunk, n - 1)
+        logp = torch.log_softmax(logits[0, s:e].float(), dim=-1)
+        out[s + 1 : e + 1] = -logp.gather(1, ids[0, s + 1 : e + 1, None]).squeeze(1).cpu()
+    return out
+
+
+def record_tokens(cache, ids, surprisal):
+    cache.add_token_data(token_id=ids.flatten(), surprisal=surprisal)
+
+
 def chat_prompt(lm, user_message):
     msgs = [{"role": "user", "content": user_message}]
     return lm.tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
@@ -52,13 +72,17 @@ def generate(lm, prompt, max_new_tokens=50, policy=None, on_step=None, return_lo
     with tracking_for(policy, cache, force=track_attention):
         if compress_before is None:
             out = lm.model(ids, cache=cache, use_cache=True)                 # prefill
+            record_tokens(cache, ids, prefill_surprisal(out.logits, ids))
         else:
-            lm.model(ids[:, :compress_before], cache=cache, use_cache=True)  # prefill, part 1
+            part1, rest = ids[:, :compress_before], ids[:, compress_before:]
+            out1 = lm.model(part1, cache=cache, use_cache=True)              # prefill, part 1
+            record_tokens(cache, part1, prefill_surprisal(out1.logits, part1))
             if policy:
                 policy(cache, -1)                                            # compress before the rest
-            rest = ids[:, compress_before:]
             pos = torch.arange(cache.next_position, cache.next_position + rest.shape[1], device=lm.device)
             out = lm.model(rest, cache=cache, position_ids=pos[None], use_cache=True)  # prefill, part 2
+            joined = torch.cat([out1.logits[:, -1:], out.logits], dim=1)     # predictions for rest's tokens
+            record_tokens(cache, rest, prefill_surprisal(joined, torch.cat([part1[:, -1:], rest], dim=1))[1:])
         for step in range(max_new_tokens):
             logits = out.logits[0, -1]
             next_id = logits.argmax()
@@ -73,6 +97,7 @@ def generate(lm, prompt, max_new_tokens=50, policy=None, on_step=None, return_lo
                 break
             pos = torch.tensor([[cache.next_position]], device=lm.device)
             out = lm.model(next_id.view(1, 1), cache=cache, position_ids=pos, use_cache=True)  # decode
+            record_tokens(cache, next_id.view(1, 1), -torch.log_softmax(logits.float(), -1)[next_id].view(1))
 
     text = lm.tokenizer.decode(token_ids, skip_special_tokens=True)
     if return_logits:

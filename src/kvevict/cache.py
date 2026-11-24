@@ -28,6 +28,7 @@ class EvictableCache(DynamicCache):
         self.n_evicted = 0
         self.attn = {}         # layer -> total attention received by each cached token (only when tracking)
         self.recent_attn = {}  # layer -> (n_recent_queries, n_cached) attention from the newest queries
+        self.token_data = {}   # name -> per-token values (e.g. token ids, surprisal), on the CPU
 
     # Called by the model once per layer on every forward pass.
     def update(self, key_states, value_states, layer_idx, *args, **kwargs):
@@ -52,6 +53,8 @@ class EvictableCache(DynamicCache):
             self.attn[layer_idx] = scores[idx.to(scores.device)]
         for layer_idx, rows in self.recent_attn.items():
             self.recent_attn[layer_idx] = rows[:, idx.to(rows.device)]
+        for name, values in self.token_data.items():
+            self.token_data[name] = values[idx]
         self.n_evicted += len(self.positions) - len(idx)
         self.positions = self.positions[idx]
 
@@ -75,6 +78,13 @@ class EvictableCache(DynamicCache):
                 old = torch.nn.functional.pad(old, (0, recent_rows.shape[1] - old.shape[1]))
                 recent_rows = torch.cat([old, recent_rows])
             self.recent_attn[layer_idx] = recent_rows[-max_recent:]
+
+    def add_token_data(self, **values):
+        """Append per-token values for newly added tokens, e.g. add_token_data(token_id=..., surprisal=...)."""
+        for name, v in values.items():
+            v = torch.as_tensor(v).detach().cpu().flatten()
+            old = self.token_data.get(name)
+            self.token_data[name] = v if old is None else torch.cat([old, v.to(old.dtype)])
 
     def attention_totals(self):
         """Total attention received per cached token, summed over all layers."""
