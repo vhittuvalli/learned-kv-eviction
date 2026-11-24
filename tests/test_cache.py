@@ -89,6 +89,48 @@ def test_eviction_equals_masking(lm, prompt):
     assert (logits - ref_logits).abs().max() < 1e-3
 
 
+def test_split_prefill_without_eviction_is_identical(lm, prompt):
+    """Reading the prompt in two parts must give the same result as reading it at once."""
+    _, _, ids, logits = generate(lm, prompt, max_new_tokens=N_TOKENS, return_logits=True)
+    _, _, ids2, logits2 = generate(lm, prompt, max_new_tokens=N_TOKENS, return_logits=True, compress_before=15)
+    assert ids2 == ids
+    assert (logits2 - logits).abs().max() < 1e-3
+
+
+def test_eviction_before_rest_of_prompt_equals_masking(lm, prompt):
+    """Evicting after part 1 of the prompt = masking those tokens for everything after part 1."""
+    split, hidden = 25, [12, 13, 14, 15, 20, 21]
+
+    def evict_at_split(cache, step):
+        if step == -1:
+            cache.evict_positions(hidden)
+
+    _, _, ids, logits = generate(lm, prompt, max_new_tokens=N_TOKENS, policy=evict_at_split,
+                                 return_logits=True, compress_before=split)
+
+    # reference: full cache, hidden tokens masked for every query after the split
+    with torch.no_grad():
+        all_ids = lm.tokenizer(prompt, return_tensors="pt").input_ids.to(lm.device)
+        cache = DynamicCache()
+        lm.model(all_ids[:, :split], cache=cache, use_cache=True)
+        total = all_ids.shape[1]
+        mask = torch.ones(1, total, dtype=torch.long, device=lm.device)
+        mask[0, hidden] = 0
+        out = lm.model(all_ids[:, split:], cache=cache, attention_mask=mask, use_cache=True)
+        ref_ids, ref_logits = [], []
+        for step in range(N_TOKENS):
+            l = out.logits[0, -1]
+            ref_ids.append(l.argmax().item())
+            ref_logits.append(l.float().cpu())
+            if step == N_TOKENS - 1 or ref_ids[-1] == lm.tokenizer.eos_token_id:
+                break
+            total += 1
+            mask = torch.cat([mask, torch.ones(1, 1, dtype=torch.long, device=lm.device)], dim=1)
+            out = lm.model(l.argmax().view(1, 1), cache=cache, attention_mask=mask, use_cache=True)
+    assert ids == ref_ids
+    assert (logits - torch.stack(ref_logits)).abs().max() < 1e-3
+
+
 def test_positions_are_tracked(lm, prompt):
     """After eviction, the cache must remember the original positions of what's left."""
     def evict_some(cache, step):

@@ -70,20 +70,42 @@ def is_correct(case, output):
     return case.answer in "".join(ch for ch in output if ch.isdigit() or ch.isspace())
 
 
-def evaluate(lm, cases, make_policy=None, max_new_tokens=12, progress=None):
+SCENARIOS = ("question_first", "question_after")
+
+
+def question_start(lm, case):
+    """Token index where the question begins (everything before it is the document)."""
+    enc = lm.tokenizer(case.prompt, return_offsets_mapping=True)
+    q_char = case.prompt.rindex(QUESTION)
+    return next(i for i, (a, b) in enumerate(enc["offset_mapping"]) if b > q_char)
+
+
+def evaluate(lm, cases, make_policy=None, max_new_tokens=12, progress=None, scenario="question_first"):
     """Run every case; make_policy(prompt_len) returns a policy (or None for the full cache).
 
+    scenario:
+        question_first  the whole prompt (document + question) is read, then the
+                        cache is compressed. The policy can see what is being asked.
+        question_after  the cache is compressed after the document, BEFORE the
+                        question is read, as in a long chat where the question
+                        comes later. The policy must guess what will matter.
+
+    The budget is a fraction of the DOCUMENT length in question_after mode, and
+    of the whole prompt in question_first mode (they differ by ~25 tokens).
     Returns one result dict per case.
     """
     from kvevict.generate import generate
 
+    assert scenario in SCENARIOS
     results = []
     for i, case in enumerate(cases):
         n_prompt = len(lm.tokenizer(case.prompt).input_ids)
-        policy = make_policy(n_prompt) if make_policy else None
-        output, cache = generate(lm, case.prompt, max_new_tokens=max_new_tokens, policy=policy)
+        split = question_start(lm, case) if scenario == "question_after" else None
+        policy = make_policy(split or n_prompt) if make_policy else None
+        output, cache = generate(lm, case.prompt, max_new_tokens=max_new_tokens, policy=policy,
+                                 compress_before=split)
         results.append({
-            "context_tokens": case.context_tokens, "depth": case.depth, "seed": case.seed,
+            "context_tokens": case.context_tokens, "depth": case.depth, "seed": case.seed, "scenario": scenario,
             "prompt_tokens": n_prompt, "cache_tokens": len(cache),
             "answer": case.answer, "output": output.strip(), "correct": is_correct(case, output),
         })
