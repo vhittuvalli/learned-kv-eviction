@@ -82,11 +82,46 @@ class H2O:
         cache.keep(torch.cat([heavy, recent]))
 
 
+class SnapKV:
+    """Keep the tokens that the newest queries (the "observation window") attend to.
+
+    Li et al., "SnapKV: LLM Knows What You are Looking for Before Generation" (2024).
+    After the prompt is read, the last `window` tokens (usually the question)
+    vote with their attention for which earlier tokens matter. Votes are
+    max-pooled over neighbors so whole phrases are kept (e.g. every digit of a
+    number), not single tokens.
+
+    Simplifications: one decision for all layers (votes summed over layers and
+    heads); the paper only compresses the prompt, so during generation we
+    re-apply the same rule with the newest 32 queries whenever the cache is
+    over budget.
+    """
+
+    needs_attention = True
+
+    def __init__(self, budget_tokens, window=32, kernel=7):
+        self.budget = budget_tokens
+        self.window = min(window, budget_tokens // 2)
+        self.kernel = kernel
+
+    def __call__(self, cache, step):
+        n = len(cache)
+        if n <= self.budget:
+            return
+        older = n - self.window
+        votes = cache.recent_attention()[:older]
+        votes = torch.nn.functional.max_pool1d(votes[None, None], self.kernel, stride=1,
+                                               padding=self.kernel // 2)[0, 0]
+        chosen = torch.topk(votes, self.budget - self.window).indices.cpu()
+        cache.keep(torch.cat([chosen, torch.arange(older, n)]))
+
+
 POLICIES = {
     "full": full_cache,
     "sliding_window": SlidingWindow,
     "streaming_llm": StreamingLLM,
     "h2o": H2O,
+    "snapkv": SnapKV,
 }
 
 

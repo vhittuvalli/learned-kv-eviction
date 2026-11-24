@@ -37,33 +37,47 @@ def track(cache):
         _active_cache = previous
 
 
-def column_attention(query, key, scaling, chunk=CHUNK):
-    """Total attention each key receives, summed over all queries and heads.
+RECENT_QUERIES = 32  # how many of the newest queries' attention rows to keep (used by SnapKV)
+
+
+def column_attention(query, key, scaling, chunk=CHUNK, n_recent=RECENT_QUERIES):
+    """How much attention each key receives.
 
     query: (batch, q_heads, q_len, dim)   key: (batch, kv_heads, k_len, dim)
     The queries are the newest q_len tokens, so query i sits at key index
     k_len - q_len + i and may only look at keys up to that index (causal).
+
+    Returns:
+        total:  (k_len,) attention summed over all queries and heads
+        recent: (min(q_len, n_recent), k_len) attention from each of the last
+                n_recent queries, summed over heads
     """
     groups = query.shape[1] // key.shape[1]
     key = key.repeat_interleave(groups, dim=1).float()
     q_len, k_len = query.shape[2], key.shape[2]
     offset = k_len - q_len
     total = torch.zeros(k_len, device=query.device)
+    recent = []
     k_idx = torch.arange(k_len, device=query.device)
     for s in range(0, q_len, chunk):
         q = query[:, :, s : s + chunk].float()
         scores = (q @ key.transpose(-1, -2)) * scaling              # (b, h, c, k)
         q_pos = offset + torch.arange(s, s + q.shape[2], device=query.device)
         scores = scores.masked_fill(k_idx[None, :] > q_pos[:, None], float("-inf"))
-        total += scores.softmax(dim=-1).sum(dim=(0, 1, 2))
-    return total
+        probs = scores.softmax(dim=-1)
+        total += probs.sum(dim=(0, 1, 2))
+        first_recent = max(0, q_len - n_recent - s)                 # rows of this chunk in the recent window
+        if first_recent < q.shape[2]:
+            recent.append(probs[:, :, first_recent:].sum(dim=(0, 1)))
+    return total, torch.cat(recent)
 
 
 def tracked_attention_forward(module, query, key, value, attention_mask, scaling=None, **kwargs):
     out = sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
     if _active_cache is not None:
         scale = scaling if scaling is not None else query.shape[-1] ** -0.5
-        _active_cache.add_attention(module.layer_idx, column_attention(query, key, scale))
+        total, recent = column_attention(query, key, scale)
+        _active_cache.add_attention(module.layer_idx, total, recent)
     return out
 
 

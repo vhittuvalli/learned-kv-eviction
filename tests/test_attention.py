@@ -39,6 +39,8 @@ def test_totals_match_full_attention_table(lm, prompt):
     for layer in [0, lm.n_layers // 2, lm.n_layers - 1]:
         expected = out.attentions[layer][0].sum(dim=(0, 1))       # sum over heads and queries
         assert torch.allclose(cache.attn[layer], expected, atol=1e-3), f"layer {layer}"
+        expected_recent = out.attentions[layer][0].sum(dim=0)[-32:]   # rows of the last 32 queries
+        assert torch.allclose(cache.recent_attn[layer], expected_recent, atol=1e-4), f"recent, layer {layer}"
 
     # also check chunking: tiny chunks must give the same answer
     old = attention.CHUNK
@@ -49,13 +51,29 @@ def test_totals_match_full_attention_table(lm, prompt):
         attention.CHUNK = old
     for layer in cache.attn:
         assert torch.allclose(cache.attn[layer], cache_small.attn[layer], atol=1e-4)
+        assert torch.allclose(cache.recent_attn[layer], cache_small.recent_attn[layer], atol=1e-5)
 
 
 def test_attention_stays_aligned_after_eviction():
     cache = EvictableCache()
     k = torch.randn(1, 2, 6, 4)
     cache.update(k, k.clone(), 0)
-    cache.add_attention(0, torch.tensor([0.0, 1, 2, 3, 4, 5]))
+    received = torch.tensor([0.0, 1, 2, 3, 4, 5])
+    cache.add_attention(0, received, recent_rows=received[None].repeat(2, 1))
     cache.evict([1, 3])
     assert cache.attn[0].tolist() == [0, 2, 4, 5]
+    assert cache.recent_attn[0].tolist() == [[0, 2, 4, 5]] * 2
     assert cache.positions.tolist() == [0, 2, 4, 5]
+
+
+def test_recent_rows_keep_only_newest_queries():
+    cache = EvictableCache()
+    k = torch.randn(1, 2, 3, 4)
+    cache.update(k, k.clone(), 0)
+    cache.add_attention(0, torch.ones(3), recent_rows=torch.ones(30, 3), max_recent=32)
+    cache.update(torch.randn(1, 2, 1, 4), torch.randn(1, 2, 1, 4), 0)   # one new token
+    cache.add_attention(0, torch.ones(4), recent_rows=torch.full((5, 4), 2.0), max_recent=32)
+    rows = cache.recent_attn[0]
+    assert rows.shape == (32, 4)          # oldest 3 rows dropped
+    assert rows[:27, 3].sum() == 0        # older queries never saw the new token
+    assert (rows[27:] == 2).all()
