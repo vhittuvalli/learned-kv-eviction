@@ -31,13 +31,18 @@ def chat_prompt(lm, user_message):
 
 @torch.no_grad()
 def generate(lm, prompt, max_new_tokens=50, policy=None, on_step=None, return_logits=False,
-             track_attention=False):
+             track_attention=False, compress_before=None):
     """Greedy generation.
 
     policy(cache, step):            may call cache.evict(...) after each step
     on_step(step, token_id, cache): called after each step, for logging
     track_attention:                record attention received per token, even
                                     if the policy doesn't need it
+    compress_before:                token index. If set, the prompt is read in
+                                    two parts: tokens before this index, then
+                                    the policy compresses the cache (step=-1),
+                                    then the rest. Used to ask the question
+                                    AFTER compression, as in a long chat.
     Returns (text, cache) or, with return_logits=True, (text, cache, token_ids, logits).
     """
     ids = lm.tokenizer(prompt, return_tensors="pt").input_ids.to(lm.device)
@@ -45,7 +50,15 @@ def generate(lm, prompt, max_new_tokens=50, policy=None, on_step=None, return_lo
     token_ids, all_logits = [], []
 
     with tracking_for(policy, cache, force=track_attention):
-        out = lm.model(ids, cache=cache, use_cache=True)                     # prefill
+        if compress_before is None:
+            out = lm.model(ids, cache=cache, use_cache=True)                 # prefill
+        else:
+            lm.model(ids[:, :compress_before], cache=cache, use_cache=True)  # prefill, part 1
+            if policy:
+                policy(cache, -1)                                            # compress before the rest
+            rest = ids[:, compress_before:]
+            pos = torch.arange(cache.next_position, cache.next_position + rest.shape[1], device=lm.device)
+            out = lm.model(rest, cache=cache, position_ids=pos[None], use_cache=True)  # prefill, part 2
         for step in range(max_new_tokens):
             logits = out.logits[0, -1]
             next_id = logits.argmax()
