@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from kvevict.cache import EvictableCache
+from kvevict.generate import tracking_for
 
 DATA = pathlib.Path(__file__).resolve().parents[2] / "data"
 
@@ -38,20 +39,20 @@ def passage_nll(lm, ids, context_tokens, policy=None):
     """Average negative log-likelihood of the tokens after the context."""
     dev = lm.device
     cache = EvictableCache()
-    # Prefill all but the last context token; the loop below feeds it, so that
-    # EVERY scored prediction happens after the policy has had a chance to evict.
-    lm.model(torch.tensor([ids[: context_tokens - 1]], device=dev), cache=cache, use_cache=True)
-    if policy:
-        policy(cache, 0)
-
     nlls = []
-    for step, t in enumerate(range(context_tokens - 1, len(ids) - 1)):
-        pos = torch.tensor([[cache.next_position]], device=dev)
-        out = lm.model(torch.tensor([[ids[t]]], device=dev), cache=cache, position_ids=pos, use_cache=True)
-        logp = F.log_softmax(out.logits[0, -1].float(), dim=-1)
-        nlls.append(-logp[ids[t + 1]].item())
+    with tracking_for(policy, cache):
+        # Prefill all but the last context token; the loop below feeds it, so that
+        # EVERY scored prediction happens after the policy has had a chance to evict.
+        lm.model(torch.tensor([ids[: context_tokens - 1]], device=dev), cache=cache, use_cache=True)
         if policy:
-            policy(cache, step + 1)
+            policy(cache, 0)
+        for step, t in enumerate(range(context_tokens - 1, len(ids) - 1)):
+            pos = torch.tensor([[cache.next_position]], device=dev)
+            out = lm.model(torch.tensor([[ids[t]]], device=dev), cache=cache, position_ids=pos, use_cache=True)
+            logp = F.log_softmax(out.logits[0, -1].float(), dim=-1)
+            nlls.append(-logp[ids[t + 1]].item())
+            if policy:
+                policy(cache, step + 1)
     return sum(nlls) / len(nlls), len(cache)
 
 

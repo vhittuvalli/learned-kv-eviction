@@ -1,0 +1,73 @@
+"""Attention tracking: record how much attention each cached token receives.
+
+Policies like H2O need to know which tokens the model "looks at". Models don't
+expose that cheaply: the full attention table for an 8,000-token prompt is
+8,000 x 8,000 scores per head per layer, far too big to keep.
+
+So we register our own attention function with Hugging Face. It:
+    1. computes the normal attention output with the fast built-in kernel
+       (so the model's results are unchanged), and
+    2. if tracking is on, separately computes the attention percentages in
+       chunks of queries and adds up, for every cached token, the total
+       attention it received (summed over queries and heads).
+
+Those totals are stored on the cache (cache.add_attention), per layer, so they
+stay aligned with the tokens when the cache evicts.
+"""
+from contextlib import contextmanager
+
+import torch
+from transformers import AttentionInterface
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
+from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
+
+IMPLEMENTATION = "kvevict_tracked"
+_active_cache = None
+CHUNK = 512
+
+
+@contextmanager
+def track(cache):
+    """Inside this block, attention received by each token is added to `cache`."""
+    global _active_cache
+    previous, _active_cache = _active_cache, cache
+    try:
+        yield
+    finally:
+        _active_cache = previous
+
+
+def column_attention(query, key, scaling, chunk=CHUNK):
+    """Total attention each key receives, summed over all queries and heads.
+
+    query: (batch, q_heads, q_len, dim)   key: (batch, kv_heads, k_len, dim)
+    The queries are the newest q_len tokens, so query i sits at key index
+    k_len - q_len + i and may only look at keys up to that index (causal).
+    """
+    groups = query.shape[1] // key.shape[1]
+    key = key.repeat_interleave(groups, dim=1).float()
+    q_len, k_len = query.shape[2], key.shape[2]
+    offset = k_len - q_len
+    total = torch.zeros(k_len, device=query.device)
+    k_idx = torch.arange(k_len, device=query.device)
+    for s in range(0, q_len, chunk):
+        q = query[:, :, s : s + chunk].float()
+        scores = (q @ key.transpose(-1, -2)) * scaling              # (b, h, c, k)
+        q_pos = offset + torch.arange(s, s + q.shape[2], device=query.device)
+        scores = scores.masked_fill(k_idx[None, :] > q_pos[:, None], float("-inf"))
+        total += scores.softmax(dim=-1).sum(dim=(0, 1, 2))
+    return total
+
+
+def tracked_attention_forward(module, query, key, value, attention_mask, scaling=None, **kwargs):
+    out = sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
+    if _active_cache is not None:
+        scale = scaling if scaling is not None else query.shape[-1] ** -0.5
+        _active_cache.add_attention(module.layer_idx, column_attention(query, key, scale))
+    return out
+
+
+AttentionInterface.register(IMPLEMENTATION, tracked_attention_forward)
+# Masks must be built exactly as for the built-in fast attention; without this,
+# Hugging Face doesn't recognize our implementation and silently drops masks.
+AttentionMaskInterface.register(IMPLEMENTATION, sdpa_mask)

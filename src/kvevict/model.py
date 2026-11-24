@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from kvevict import attention  # registers the tracked attention implementation
+
 DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 
 
@@ -39,8 +41,11 @@ class LoadedModel:
         return getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
 
 
-def load_model(name=DEFAULT_MODEL, device=None, dtype=torch.bfloat16):
+def load_model(name=DEFAULT_MODEL, device=None, dtype=torch.bfloat16, attn_implementation=attention.IMPLEMENTATION):
+    """Uses our tracked attention by default. It behaves exactly like the built-in
+    fast attention unless tracking is switched on (see attention.py)."""
     device = device or pick_device()
     tokenizer = AutoTokenizer.from_pretrained(name)
-    model = AutoModelForCausalLM.from_pretrained(name, dtype=dtype).to(device).eval()
+    model = AutoModelForCausalLM.from_pretrained(name, dtype=dtype, attn_implementation=attn_implementation)
+    model = model.to(device).eval()
     return LoadedModel(model=model, tokenizer=tokenizer, device=device, name=name)

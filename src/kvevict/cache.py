@@ -26,6 +26,7 @@ class EvictableCache(DynamicCache):
         self.positions = torch.empty(0, dtype=torch.long)  # original position of each cached token
         self.next_position = 0                              # position the next new token gets
         self.n_evicted = 0
+        self.attn = {}  # layer -> total attention received by each cached token (only when tracking)
 
     # Called by the model once per layer on every forward pass.
     def update(self, key_states, value_states, layer_idx, *args, **kwargs):
@@ -46,8 +47,23 @@ class EvictableCache(DynamicCache):
             dev_idx = idx.to(layer.keys.device)
             layer.keys = layer.keys.index_select(-2, dev_idx)
             layer.values = layer.values.index_select(-2, dev_idx)
+        for layer_idx, scores in self.attn.items():
+            self.attn[layer_idx] = scores[idx.to(scores.device)]
         self.n_evicted += len(self.positions) - len(idx)
         self.positions = self.positions[idx]
+
+    def add_attention(self, layer_idx, received):
+        """Add attention received by each cached token in one forward pass (see attention.py)."""
+        prev = self.attn.get(layer_idx)
+        if prev is None:
+            prev = torch.zeros(0, device=received.device)
+        if len(prev) < len(received):  # new tokens arrived: they start at zero
+            prev = torch.cat([prev, torch.zeros(len(received) - len(prev), device=prev.device)])
+        self.attn[layer_idx] = prev + received
+
+    def attention_totals(self):
+        """Total attention received per cached token, summed over all layers."""
+        return torch.stack(list(self.attn.values())).sum(0)
 
     def evict(self, indices):
         """Delete the cached tokens at these indices, in every layer."""
