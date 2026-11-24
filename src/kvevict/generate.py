@@ -1,14 +1,17 @@
 """A hand-written generation loop.
 
 We don't use model.generate() because we need to step in between words to
-inspect (and later evict from) the KV cache:
+inspect and evict from the KV cache:
 
     1. prefill: read the whole prompt at once, filling the cache
     2. decode:  one new token at a time, each reading the cache
-                <-- between steps is where eviction will go
+                <-- between steps, `policy` may evict tokens
+
+Each new token is given its true position explicitly (see cache.py for why).
 """
 import torch
-from transformers import DynamicCache
+
+from kvevict.cache import EvictableCache
 
 
 def chat_prompt(lm, user_message):
@@ -17,24 +20,35 @@ def chat_prompt(lm, user_message):
 
 
 @torch.no_grad()
-def generate(lm, prompt, max_new_tokens=50, on_step=None):
-    """Greedy generation. `on_step(step, token_id, cache)` is called after every token."""
+def generate(lm, prompt, max_new_tokens=50, policy=None, on_step=None, return_logits=False):
+    """Greedy generation.
+
+    policy(cache, step):            may call cache.evict(...) after each step
+    on_step(step, token_id, cache): called after each step, for logging
+    Returns (text, cache) or, with return_logits=True, (text, cache, token_ids, logits).
+    """
     ids = lm.tokenizer(prompt, return_tensors="pt").input_ids.to(lm.device)
-    cache = DynamicCache()
+    cache = EvictableCache()
 
-    out = lm.model(ids, past_key_values=cache, use_cache=True)       # prefill
-    next_id = out.logits[0, -1].argmax()
-    generated = [next_id.item()]
-    if on_step:
-        on_step(0, next_id.item(), cache)
+    out = lm.model(ids, cache=cache, use_cache=True)                     # prefill
+    token_ids, all_logits = [], []
 
-    for step in range(1, max_new_tokens):
-        if next_id.item() == lm.tokenizer.eos_token_id:
-            break
-        out = lm.model(next_id.view(1, 1), past_key_values=cache, use_cache=True)  # decode
-        next_id = out.logits[0, -1].argmax()
-        generated.append(next_id.item())
+    for step in range(max_new_tokens):
+        logits = out.logits[0, -1]
+        next_id = logits.argmax()
+        token_ids.append(next_id.item())
+        if return_logits:
+            all_logits.append(logits.float().cpu())
+        if policy:
+            policy(cache, step)
         if on_step:
             on_step(step, next_id.item(), cache)
+        if next_id.item() == lm.tokenizer.eos_token_id or step == max_new_tokens - 1:
+            break
+        pos = torch.tensor([[cache.next_position]], device=lm.device)
+        out = lm.model(next_id.view(1, 1), cache=cache, position_ids=pos, use_cache=True)  # decode
 
-    return lm.tokenizer.decode(generated, skip_special_tokens=True), cache
+    text = lm.tokenizer.decode(token_ids, skip_special_tokens=True)
+    if return_logits:
+        return text, cache, token_ids, torch.stack(all_logits)
+    return text, cache
