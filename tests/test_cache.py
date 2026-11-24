@@ -1,0 +1,102 @@
+"""Correctness checks for EvictableCache and the generation loop.
+
+Run: .venv/bin/python -m pytest tests -v
+
+Uses float32 so that even tiny numerical differences would show up.
+"""
+import pytest
+import torch
+from transformers import DynamicCache
+
+from kvevict.generate import chat_prompt, generate
+from kvevict.model import load_model
+
+N_TOKENS = 30
+PROMPT = "My locker code is 4817. Remember it. Now write a short sentence about the weather."
+
+
+@pytest.fixture(scope="module")
+def lm():
+    return load_model(dtype=torch.float32)
+
+
+@pytest.fixture(scope="module")
+def prompt(lm):
+    return chat_prompt(lm, PROMPT)
+
+
+def test_no_eviction_matches_huggingface_generate(lm, prompt):
+    """With no eviction, our loop must produce exactly what HF's generate() does."""
+    _, _, ours, _ = generate(lm, prompt, max_new_tokens=N_TOKENS, return_logits=True)
+    ids = lm.tokenizer(prompt, return_tensors="pt").input_ids.to(lm.device)
+    # Qwen's default config adds sampling and a repetition penalty; turn them off for plain greedy decoding
+    ref = lm.model.generate(ids, max_new_tokens=N_TOKENS, do_sample=False, top_p=None, top_k=None,
+                            temperature=None, repetition_penalty=1.0)
+    ref = ref[0, ids.shape[1]:].tolist()
+    assert ours == ref
+
+
+def test_keeping_everything_is_identical(lm, prompt):
+    """Running the eviction machinery but keeping all tokens must change nothing."""
+    _, _, base_ids, base_logits = generate(lm, prompt, max_new_tokens=N_TOKENS, return_logits=True)
+
+    def keep_all(cache, step):
+        cache.keep(range(len(cache)))
+
+    _, cache, ids, logits = generate(lm, prompt, max_new_tokens=N_TOKENS, policy=keep_all, return_logits=True)
+    assert ids == base_ids
+    assert torch.equal(logits, base_logits)
+    assert cache.n_evicted == 0
+
+
+@torch.no_grad()
+def _generate_with_mask(lm, prompt, hidden_positions, n_tokens):
+    """Reference: keep the FULL cache, but tell attention to ignore some positions.
+    This is what eviction should be equivalent to."""
+    ids = lm.tokenizer(prompt, return_tensors="pt").input_ids.to(lm.device)
+    cache = DynamicCache()
+    out = lm.model(ids, cache=cache, use_cache=True)  # prefill sees everything, as with eviction
+    total = ids.shape[1]
+    token_ids, all_logits = [], []
+    for step in range(n_tokens):
+        logits = out.logits[0, -1]
+        token_ids.append(logits.argmax().item())
+        all_logits.append(logits.float().cpu())
+        if step == n_tokens - 1 or token_ids[-1] == lm.tokenizer.eos_token_id:
+            break
+        total += 1
+        mask = torch.ones(1, total, dtype=torch.long, device=lm.device)
+        mask[0, hidden_positions] = 0
+        out = lm.model(logits.argmax().view(1, 1), cache=cache, attention_mask=mask, use_cache=True)
+    return token_ids, torch.stack(all_logits)
+
+
+def test_eviction_equals_masking(lm, prompt):
+    """Evicting tokens must give the same result as masking them out of attention.
+    If positions were handled wrongly after eviction, this would fail."""
+    hidden = [12, 13, 14, 15, 20, 21]  # some prompt tokens
+
+    def evict_after_prefill(cache, step):
+        if step == 0:
+            cache.evict_positions(hidden)
+
+    _, cache, ids, logits = generate(lm, prompt, max_new_tokens=N_TOKENS,
+                                     policy=evict_after_prefill, return_logits=True)
+    ref_ids, ref_logits = _generate_with_mask(lm, prompt, hidden, N_TOKENS)
+
+    assert cache.n_evicted == len(hidden)
+    assert ids == ref_ids
+    assert (logits - ref_logits).abs().max() < 1e-3
+
+
+def test_positions_are_tracked(lm, prompt):
+    """After eviction, the cache must remember the original positions of what's left."""
+    def evict_some(cache, step):
+        if step == 0:
+            cache.evict([0, 1, 2])
+
+    _, cache = generate(lm, prompt, max_new_tokens=5, policy=evict_some)
+    n_prompt = len(lm.tokenizer(prompt).input_ids)
+    assert cache.positions[:3].tolist() == [3, 4, 5]
+    assert cache.next_position == n_prompt + 4   # prompt + 4 decoded tokens fed back in
+    assert len(cache) == cache.next_position - 3
