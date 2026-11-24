@@ -1,0 +1,43 @@
+"""Checks for fact tasks and telemetry collection."""
+import numpy as np
+import pytest
+
+from kvevict.features import N_FEATURES
+from kvevict.model import load_model
+from kvevict.tasks import HELDOUT_TEMPLATES, TRAIN_TEMPLATES, make_document
+from kvevict.telemetry import collect_document
+
+
+@pytest.fixture(scope="module")
+def lm():
+    return load_model()
+
+
+def test_train_and_heldout_wording_never_overlap():
+    train = {s for _, s, _ in TRAIN_TEMPLATES} | {q for _, _, q in TRAIN_TEMPLATES}
+    held = {s for _, s, _ in HELDOUT_TEMPLATES} | {q for _, _, q in HELDOUT_TEMPLATES}
+    assert not train & held
+
+
+def test_documents_are_reproducible_and_contain_facts(lm):
+    a = make_document(lm.tokenizer, "train", 600, seed=3)
+    b = make_document(lm.tokenizer, "train", 600, seed=3)
+    assert a.document == b.document
+    assert 1 <= len(a.facts) <= 3
+    for f in a.facts:
+        assert f.statement in a.document and f.answer in f.statement
+
+
+def test_collect_document(lm):
+    doc = make_document(lm.tokenizer, "train", 600, seed=5)
+    r = collect_document(lm, doc)
+    n = r["meta"]["n_doc_tokens"]
+    assert r["X"].shape == (n, N_FEATURES) and np.isfinite(r["X"]).all()
+    assert r["label_per_fact"].shape == (n, len(doc.facts))
+    assert (r["label_max"] >= 0).all()
+    for j in range(len(doc.facts)):
+        assert (r["answer_of"] == j).any(), "every fact's answer tokens are located"
+        assert set(np.where(r["answer_of"] == j)[0]) <= set(np.where(r["statement_of"] == j)[0])
+    # the future (question + answer) should look at the answer tokens far more than at a typical token
+    answer_tokens = r["answer_of"] >= 0
+    assert np.median(r["label_max"][answer_tokens]) > 5 * np.median(r["label_max"])
