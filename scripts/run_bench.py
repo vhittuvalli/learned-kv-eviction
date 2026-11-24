@@ -6,6 +6,7 @@ Usage:
     .venv/bin/python scripts/run_bench.py --policy full --quick
 
 Results are saved to results/<model>/<policy>_b<budget>.json
+(with a _qafter suffix for --scenario question_after)
 """
 import argparse
 import json
@@ -29,6 +30,9 @@ p.add_argument("--seeds", type=int, default=3)
 p.add_argument("--ppl-passages", type=int, default=5)
 p.add_argument("--ppl-context", type=int, default=2000)
 p.add_argument("--ppl-targets", type=int, default=256)
+p.add_argument("--scenario", default="question_first", choices=needle.SCENARIOS,
+               help="question_after: compress the cache before the question is read "
+                    "(needle only; perplexity has no question, so it is skipped)")
 p.add_argument("--quick", action="store_true", help="small run for testing the pipeline")
 args = p.parse_args()
 
@@ -46,25 +50,28 @@ passages = perplexity.load_passages(lm, args.ppl_passages, args.ppl_context + ar
 for budget in budgets:
     t0 = time.time()
     make_policy = policy_factory(args.policy, budget)
-    print(f"\n=== {args.policy} @ budget {budget:.0%} on {lm.name} ===")
+    print(f"\n=== {args.policy} @ budget {budget:.0%} on {lm.name} ({args.scenario}) ===")
 
-    needle_results = needle.evaluate(lm, cases, make_policy)
+    needle_results = needle.evaluate(lm, cases, make_policy, scenario=args.scenario)
     acc = {}
     for n in args.lengths:
         rs = [r for r in needle_results if r["context_tokens"] == n]
         acc[n] = sum(r["correct"] for r in rs) / len(rs)
         print(f"  needle @ {n:5d} tokens: {acc[n]:.0%} correct")
 
-    ppl = perplexity.evaluate(lm, passages, args.ppl_context, make_policy)
-    print(f"  perplexity: {ppl['perplexity']:.2f}")
+    ppl = None
+    if args.scenario == "question_first":
+        ppl = perplexity.evaluate(lm, passages, args.ppl_context, make_policy)
+        print(f"  perplexity: {ppl['perplexity']:.2f}")
 
     record = {
-        "model": lm.name, "policy": args.policy, "budget": budget, "args": vars(args),
+        "model": lm.name, "policy": args.policy, "budget": budget, "scenario": args.scenario, "args": vars(args),
         "needle_accuracy_by_length": acc,
         "needle_accuracy": sum(r["correct"] for r in needle_results) / len(needle_results),
         "needle_cases": needle_results, "perplexity": ppl,
         "seconds": time.time() - t0,
     }
-    path = out_dir / f"{args.policy}_b{budget:g}.json"
+    suffix = "" if args.scenario == "question_first" else "_qafter"
+    path = out_dir / f"{args.policy}_b{budget:g}{suffix}.json"
     path.write_text(json.dumps(record, indent=1))
     print(f"  saved {path.relative_to(ROOT)} ({record['seconds']:.0f}s)")
