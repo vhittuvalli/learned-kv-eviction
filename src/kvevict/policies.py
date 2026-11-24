@@ -54,10 +54,39 @@ class StreamingLLM:
             cache.keep(list(range(self.n_sink)) + list(range(n - n_recent, n)))
 
 
+class H2O:
+    """Heavy-Hitter Oracle: keep recent tokens plus the tokens that have received
+    the most attention so far (like LFU).
+
+    Zhang et al., "H2O: Heavy-Hitter Oracle for Efficient Generative Inference
+    of Large Language Models" (2023). Simplification: the original evicts
+    separately per layer and head; here one decision applies to every layer,
+    using attention summed over layers and heads.
+    """
+
+    needs_attention = True
+
+    def __init__(self, budget_tokens, recent_fraction=0.5):
+        self.budget = budget_tokens
+        self.n_recent = max(1, int(budget_tokens * recent_fraction))
+
+    def __call__(self, cache, step):
+        n = len(cache)
+        if n <= self.budget:
+            return
+        older = n - self.n_recent                       # candidates: everything but the recent window
+        scores = cache.attention_totals()[:older]
+        n_heavy = self.budget - self.n_recent
+        heavy = torch.topk(scores, n_heavy).indices.cpu() if n_heavy > 0 else torch.empty(0, dtype=torch.long)
+        recent = torch.arange(older, n)
+        cache.keep(torch.cat([heavy, recent]))
+
+
 POLICIES = {
     "full": full_cache,
     "sliding_window": SlidingWindow,
     "streaming_llm": StreamingLLM,
+    "h2o": H2O,
 }
 
 

@@ -2,7 +2,7 @@
 import torch
 
 from kvevict.cache import EvictableCache
-from kvevict.policies import SlidingWindow, StreamingLLM
+from kvevict.policies import H2O, SlidingWindow, StreamingLLM
 
 
 def fake_cache(n_tokens, n_layers=2):
@@ -32,3 +32,14 @@ def test_under_budget_does_nothing():
     StreamingLLM(8)(cache, 0)
     assert cache.positions.tolist() == list(range(5))
     assert cache.n_evicted == 0
+
+
+def test_h2o_keeps_heavy_hitters_and_recent():
+    cache = fake_cache(20)
+    received = torch.zeros(20)
+    received[[0, 5, 9]] = torch.tensor([10.0, 8.0, 6.0])   # the heavy hitters
+    received[7] = 1.0
+    for layer in range(2):
+        cache.add_attention(layer, received)
+    H2O(8, recent_fraction=0.5)(cache, 0)                  # 4 heavy + 4 recent
+    assert cache.positions.tolist() == [0, 5, 7, 9, 16, 17, 18, 19]
