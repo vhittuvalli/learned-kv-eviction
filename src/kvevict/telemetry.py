@@ -39,8 +39,12 @@ def _token_spans(enc, char_start, char_end):
 
 
 @torch.no_grad()
-def _answer_from(lm, cache, rest_ids, max_new_tokens=16):
-    """Feed the question tokens into an existing cache, then answer greedily (full cache)."""
+def _answer_from(lm, cache, rest_ids, max_new_tokens=40):
+    """Feed the question tokens into an existing cache, then answer greedily (full cache).
+
+    The limit is generous because the model often answers in a full sentence and
+    numbers are one token per digit; a short limit cut answers off mid-number.
+    """
     dev = lm.device
     rest = torch.tensor([rest_ids], device=dev)
     pos = torch.arange(cache.next_position, cache.next_position + len(rest_ids), device=dev)
