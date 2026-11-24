@@ -2,7 +2,7 @@
 import torch
 
 from kvevict.cache import EvictableCache
-from kvevict.policies import H2O, SlidingWindow, StreamingLLM
+from kvevict.policies import H2O, SlidingWindow, SnapKV, StreamingLLM
 
 
 def fake_cache(n_tokens, n_layers=2):
@@ -43,3 +43,15 @@ def test_h2o_keeps_heavy_hitters_and_recent():
         cache.add_attention(layer, received)
     H2O(8, recent_fraction=0.5)(cache, 0)                  # 4 heavy + 4 recent
     assert cache.positions.tolist() == [0, 5, 7, 9, 16, 17, 18, 19]
+
+
+def test_snapkv_keeps_what_the_window_looks_at_plus_neighbors():
+    cache = fake_cache(40)
+    recent = torch.zeros(4, 40)
+    recent[:, 10] = 5.0                      # the newest queries all look at token 10
+    for layer in range(2):
+        cache.add_attention(layer, torch.zeros(40), recent_rows=recent)
+    SnapKV(16, window=8, kernel=7)(cache, 0)   # 8 chosen + 8 window
+    kept = cache.positions.tolist()
+    assert kept[-8:] == list(range(32, 40))            # observation window
+    assert {7, 8, 9, 10, 11, 12, 13} <= set(kept[:8])  # token 10 and its neighbors (pool width 7)
