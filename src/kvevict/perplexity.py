@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from kvevict.cache import EvictableCache
-from kvevict.generate import tracking_for
+from kvevict.generate import prefill_surprisal, record_tokens, tracking_for
 
 DATA = pathlib.Path(__file__).resolve().parents[2] / "data"
 
@@ -43,12 +43,16 @@ def passage_nll(lm, ids, context_tokens, policy=None):
     with tracking_for(policy, cache):
         # Prefill all but the last context token; the loop below feeds it, so that
         # EVERY scored prediction happens after the policy has had a chance to evict.
-        lm.model(torch.tensor([ids[: context_tokens - 1]], device=dev), cache=cache, use_cache=True)
+        context = torch.tensor([ids[: context_tokens - 1]], device=dev)
+        out = lm.model(context, cache=cache, use_cache=True)
+        record_tokens(cache, context, prefill_surprisal(out.logits, context))
+        logp = F.log_softmax(out.logits[0, -1].float(), dim=-1)   # prediction for the next token fed
         if policy:
             policy(cache, 0)
         for step, t in enumerate(range(context_tokens - 1, len(ids) - 1)):
             pos = torch.tensor([[cache.next_position]], device=dev)
             out = lm.model(torch.tensor([[ids[t]]], device=dev), cache=cache, position_ids=pos, use_cache=True)
+            record_tokens(cache, torch.tensor([ids[t]]), -logp[ids[t]].view(1))
             logp = F.log_softmax(out.logits[0, -1].float(), dim=-1)
             nlls.append(-logp[ids[t + 1]].item())
             if policy:
