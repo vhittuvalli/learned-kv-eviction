@@ -63,3 +63,30 @@ def make_case(lm, context_tokens, depth, seed, haystack=None):
 def make_cases(lm, lengths, depths, seeds):
     haystack = load_haystack()
     return [make_case(lm, n, d, s, haystack) for n in lengths for d in depths for s in seeds]
+
+
+def is_correct(case, output):
+    """Correct if the exact number appears in the model's reply."""
+    return case.answer in "".join(ch for ch in output if ch.isdigit() or ch.isspace())
+
+
+def evaluate(lm, cases, make_policy=None, max_new_tokens=12, progress=None):
+    """Run every case; make_policy(prompt_len) returns a policy (or None for the full cache).
+
+    Returns one result dict per case.
+    """
+    from kvevict.generate import generate
+
+    results = []
+    for i, case in enumerate(cases):
+        n_prompt = len(lm.tokenizer(case.prompt).input_ids)
+        policy = make_policy(n_prompt) if make_policy else None
+        output, cache = generate(lm, case.prompt, max_new_tokens=max_new_tokens, policy=policy)
+        results.append({
+            "context_tokens": case.context_tokens, "depth": case.depth, "seed": case.seed,
+            "prompt_tokens": n_prompt, "cache_tokens": len(cache),
+            "answer": case.answer, "output": output.strip(), "correct": is_correct(case, output),
+        })
+        if progress:
+            progress(i + 1, len(cases), results[-1])
+    return results
