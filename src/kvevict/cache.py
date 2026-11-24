@@ -26,7 +26,8 @@ class EvictableCache(DynamicCache):
         self.positions = torch.empty(0, dtype=torch.long)  # original position of each cached token
         self.next_position = 0                              # position the next new token gets
         self.n_evicted = 0
-        self.attn = {}  # layer -> total attention received by each cached token (only when tracking)
+        self.attn = {}         # layer -> total attention received by each cached token (only when tracking)
+        self.recent_attn = {}  # layer -> (n_recent_queries, n_cached) attention from the newest queries
 
     # Called by the model once per layer on every forward pass.
     def update(self, key_states, value_states, layer_idx, *args, **kwargs):
@@ -49,11 +50,18 @@ class EvictableCache(DynamicCache):
             layer.values = layer.values.index_select(-2, dev_idx)
         for layer_idx, scores in self.attn.items():
             self.attn[layer_idx] = scores[idx.to(scores.device)]
+        for layer_idx, rows in self.recent_attn.items():
+            self.recent_attn[layer_idx] = rows[:, idx.to(rows.device)]
         self.n_evicted += len(self.positions) - len(idx)
         self.positions = self.positions[idx]
 
-    def add_attention(self, layer_idx, received):
-        """Add attention received by each cached token in one forward pass (see attention.py)."""
+    def add_attention(self, layer_idx, received, recent_rows=None, max_recent=32):
+        """Record attention from one forward pass (see attention.py).
+
+        received:    (n_cached,) total attention each token got in this pass; accumulated
+        recent_rows: (r, n_cached) attention from the newest queries; the last
+                     `max_recent` rows across passes are kept
+        """
         prev = self.attn.get(layer_idx)
         if prev is None:
             prev = torch.zeros(0, device=received.device)
@@ -61,9 +69,20 @@ class EvictableCache(DynamicCache):
             prev = torch.cat([prev, torch.zeros(len(received) - len(prev), device=prev.device)])
         self.attn[layer_idx] = prev + received
 
+        if recent_rows is not None:
+            old = self.recent_attn.get(layer_idx)
+            if old is not None:
+                old = torch.nn.functional.pad(old, (0, recent_rows.shape[1] - old.shape[1]))
+                recent_rows = torch.cat([old, recent_rows])
+            self.recent_attn[layer_idx] = recent_rows[-max_recent:]
+
     def attention_totals(self):
         """Total attention received per cached token, summed over all layers."""
         return torch.stack(list(self.attn.values())).sum(0)
+
+    def recent_attention(self):
+        """Attention each cached token got from the newest queries, summed over queries and layers."""
+        return torch.stack([rows.sum(0) for rows in self.recent_attn.values()]).sum(0)
 
     def evict(self, indices):
         """Delete the cached tokens at these indices, in every layer."""
