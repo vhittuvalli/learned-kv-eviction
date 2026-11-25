@@ -147,12 +147,21 @@ class Learned:
 
     Attention is only tracked if the scorer uses attention features; a scorer
     trained without them (LITE_CHECKPOINT) runs on the fast attention path.
+
+    BATCHED EVICTION (`slack`): scoring the whole cache to drop a single token
+    after every generated token is wasteful. With slack > 0, whenever the cache
+    goes over budget the policy evicts down to (budget - slack), so the next
+    `slack` tokens fit without calling the scorer again. The budget stays a
+    hard cap: the cache never holds more than `budget` tokens. The slack is at
+    most 1/8 of the budget, so small budgets keep most of their room.
     """
 
-    def __init__(self, budget_tokens, checkpoint=DEFAULT_CHECKPOINT, window=32):
+    def __init__(self, budget_tokens, checkpoint=DEFAULT_CHECKPOINT, window=32, slack=0):
         from kvevict.features import ATTENTION_FEATURES, FEATURE_NAMES
         self.budget = budget_tokens
         self.window = min(window, budget_tokens // 4)
+        self.slack = min(slack, budget_tokens // 8)
+        self.n_evictions = 0
         self.model, ckpt, self.tokenizer = _load_scorer(str(checkpoint))
         self.pool = ckpt.get("pool", 1)
         used = {FEATURE_NAMES[i] for i in self.model.config["columns"]}
@@ -171,8 +180,10 @@ class Learned:
         if n <= self.budget:
             return
         older = n - self.window
-        chosen = torch.topk(self.scores(cache)[:older], self.budget - self.window).indices
+        target = self.budget - self.slack
+        chosen = torch.topk(self.scores(cache)[:older], target - self.window).indices
         cache.keep(torch.cat([chosen, torch.arange(older, n)]))
+        self.n_evictions += 1
 
 
 POLICIES = {
@@ -182,7 +193,8 @@ POLICIES = {
     "h2o": H2O,
     "snapkv": SnapKV,
     "learned": Learned,
-    "learned_lite": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT),
+    "learned_lite": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT, slack=32),
+    "learned_lite_unbatched": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT),
 }
 
 
