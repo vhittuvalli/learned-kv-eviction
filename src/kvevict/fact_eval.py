@@ -31,3 +31,13 @@ def evaluate(lm, docs, make_policy=None, max_new_tokens=40, progress=None):
         if progress:
             progress(len(records))
     return records
+
+
+def wilson(k, n, z=1.96):
+    """95% confidence interval for a proportion k/n (Wilson score interval)."""
+    if n == 0:
+        return (0.0, 0.0)
+    p = k / n
+    centre = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / (1 + z * z / n)
+    return (max(0.0, centre - half), min(1.0, centre + half))
