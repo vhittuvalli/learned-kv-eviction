@@ -44,3 +44,16 @@ def test_features_follow_evictions(lm):
     X = token_features(cache, lm.tokenizer)
     assert X.shape[0] == len(cache)
     assert torch.isfinite(X).all()
+
+
+def test_features_without_attention_tracking_zero_only_the_attention_columns(lm):
+    from kvevict.features import ATTENTION_FEATURES, FEATURE_NAMES, token_features
+    from kvevict.generate import chat_prompt, generate
+    prompt = chat_prompt(lm, "The access code is BA47-2391. Remember it.")
+    _, tracked = generate(lm, prompt, max_new_tokens=1, track_attention=True)
+    _, plain = generate(lm, prompt, max_new_tokens=1)
+    a, b = token_features(tracked, lm.tokenizer), token_features(plain, lm.tokenizer)
+    att = [FEATURE_NAMES.index(n) for n in ATTENTION_FEATURES]
+    rest = [i for i in range(len(FEATURE_NAMES)) if i not in att]
+    assert (b[:, att] == 0).all() and a[:, att].abs().sum() > 0
+    assert torch.allclose(a[:, rest], b[:, rest], atol=1e-2)
