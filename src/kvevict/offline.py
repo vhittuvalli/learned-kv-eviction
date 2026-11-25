@@ -44,3 +44,17 @@ def fact_survival(d, score, budget):
             survived += kept[ans == j].all()
             total += 1
     return survived / total
+
+
+def pool_by_doc(score, doc, kernel):
+    """Max of each token's score and its neighbors' (+-kernel//2), within each document.
+
+    Keeps whole phrases together, e.g. every digit of a number."""
+    if kernel <= 1:
+        return score
+    out = np.empty_like(score)
+    for d in np.unique(doc):
+        m = np.where(doc == d)[0]
+        s = np.pad(score[m], kernel // 2, constant_values=-np.inf)
+        out[m] = np.lib.stride_tricks.sliding_window_view(s, kernel).max(axis=1)
+    return out
