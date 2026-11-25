@@ -4,8 +4,9 @@ The learned policy scores tokens from these features. The same function is
 used to build training data (telemetry.py) and inside the policy, so training
 and real use always see identical inputs.
 
-Requires attention tracking to be on (cache.attn / cache.recent_attn filled)
-and token data recorded (cache.token_data, done by the generation loop).
+Requires token data recorded (cache.token_data, done by the generation loop).
+The attention features need attention tracking (cache.attn / cache.recent_attn);
+without it they are 0, which is fine for a scorer trained without them.
 """
 import functools
 import string
@@ -41,6 +42,8 @@ FEATURE_NAMES = [
     "n_chars",
 ]
 N_FEATURES = len(FEATURE_NAMES)
+ATTENTION_FEATURES = ["log_attn_total", "attn_per_query", "attn_early", "attn_middle", "attn_late",
+                      "log_recent_votes", "recent_votes_pooled"]
 POOL = 7
 
 
@@ -73,11 +76,15 @@ def token_features(cache, tokenizer):
     now = float(cache.next_position)
     n_seen = (now - pos).clamp(min=1)                       # later tokens that could attend to it
 
-    layers = sorted(cache.attn)
-    per_layer = torch.stack([cache.attn[l].float().cpu() for l in layers])          # (L, n)
+    layers = range(len(cache.layers))
+    if cache.attn:
+        per_layer = torch.stack([cache.attn[l].float().cpu() for l in sorted(cache.attn)])  # (L, n)
+        recent = cache.recent_attention().float().cpu()
+    else:                                                    # attention not tracked
+        per_layer = torch.zeros(3, len(pos))
+        recent = torch.zeros(len(pos))
     thirds = torch.tensor_split(per_layer, 3)
     total = per_layer.sum(0)
-    recent = cache.recent_attention().float().cpu()
 
     keys = torch.stack([cache.layers[l].keys[0].float().norm(dim=-1).mean(0).cpu() for l in layers])
     values = torch.stack([cache.layers[l].values[0].float().norm(dim=-1).mean(0).cpu() for l in layers])
