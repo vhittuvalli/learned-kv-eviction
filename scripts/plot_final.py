@@ -53,16 +53,12 @@ def load_facts():
     return runs
 
 
-def label_end(ax, x, y, text, color):
-    ax.annotate(text, (x, y), xytext=(6, 0), textcoords="offset points", va="center",
-                fontsize=9, color=INK)
-
-
 def accuracy_vs_budget(runs):
     fig, ax = plt.subplots(figsize=(7.5, 4.5))
     full = runs["full"][1.0]
     ax.axhline(100 * full["accuracy"], color=FULL[1], linestyle="--", linewidth=1.5)
-    ax.text(0.04, 100 * full["accuracy"] + 2, f"{FULL[0]} ({full['accuracy']:.0%})", color=MUTED, fontsize=9)
+    ax.text(0.45, 100 * full["accuracy"] + 2, f"{FULL[0]} ({full['accuracy']:.0%})", color=MUTED, fontsize=9,
+            ha="center", transform=ax.get_yaxis_transform())
     for name, (label, color, marker) in STYLE.items():
         if name not in runs:
             continue
@@ -72,12 +68,11 @@ def accuracy_vs_budget(runs):
         hi = [100 * runs[name][x]["ci95"][1] for x in b]
         ax.fill_between(b, lo, hi, color=color, alpha=0.12, linewidth=0)
         ax.plot(b, acc, color=color, marker=marker, markersize=7, linewidth=2, label=label)
-        label_end(ax, b[-1], acc[-1], label, color)
     budgets = sorted({x for n in STYLE if n in runs for x in runs[n]})
     ax.set_xscale("log")
     ax.set_xticks(budgets, [f"{x:.0%}" for x in budgets])
     ax.minorticks_off()
-    ax.set_xlim(budgets[0] * 0.85, budgets[-1] * 1.9)
+    ax.set_xlim(budgets[0] * 0.85, budgets[-1] * 1.25)
     ax.set_ylim(0, 100)
     ax.set_xlabel("KV cache kept (% of document tokens)", color=INK)
     ax.set_ylabel("questions answered correctly (%)", color=INK)
@@ -85,7 +80,7 @@ def accuracy_vs_budget(runs):
     ax.set_title(f"Held-out facts, cache compressed before the question\n"
                  f"Qwen2.5-0.5B, {n} questions, 1k-8k tokens; bands = 95% CI", fontsize=11, color=INK, loc="left")
     style_axes(ax)
-    ax.legend(frameon=False, fontsize=9, loc="lower right")
+    ax.legend(fontsize=9, loc="upper left", facecolor="white", edgecolor="none", framealpha=1)
     return fig
 
 
@@ -96,24 +91,22 @@ def accuracy_by_length(runs, budget=0.1):
     xs = [int(n) for n in lengths]
     ax.plot(xs, [100 * full[n] for n in lengths], color=FULL[1], linestyle="--", linewidth=1.5, marker="x",
             markersize=7, label=FULL[0])
-    label_end(ax, xs[-1], 100 * full[lengths[-1]], FULL[0], FULL[1])
     for name, (label, color, marker) in STYLE.items():
         if budget not in runs.get(name, {}):
             continue
         by = runs[name][budget]["by_length"]
         ys = [100 * by[n] for n in lengths]
         ax.plot(xs, ys, color=color, marker=marker, markersize=7, linewidth=2, label=label)
-        label_end(ax, xs[-1], ys[-1], label, color)
     ax.set_xscale("log")
     ax.set_xticks(xs, [f"{x // 1000}k" for x in xs])
     ax.minorticks_off()
-    ax.set_xlim(xs[0] * 0.85, xs[-1] * 2.0)
+    ax.set_xlim(xs[0] * 0.85, xs[-1] * 1.15)
     ax.set_ylim(0, 100)
     ax.set_xlabel("document length (tokens); the scorer was trained on 1k-4k only", color=INK)
     ax.set_ylabel("questions answered correctly (%)", color=INK)
     ax.set_title(f"Accuracy by document length, keeping {budget:.0%} of the cache", fontsize=11, color=INK, loc="left")
     style_axes(ax)
-    ax.legend(frameon=False, fontsize=9, loc="lower left")
+    ax.legend(frameon=False, fontsize=9, ncol=3, loc="upper center", bbox_to_anchor=(0.5, -0.16))
     return fig
 
 
