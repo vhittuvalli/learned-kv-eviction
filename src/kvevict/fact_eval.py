@@ -8,12 +8,27 @@ cache to the budget, then ask the question and check the generated answer.
 The cache is compressed BEFORE the question is read (the question_after
 scenario), and the budget is a fraction of the document length.
 """
+import gc
+
+import torch
+
 from kvevict.generate import generate
 from kvevict.tasks import is_correct
 from kvevict.telemetry import _split_index
 
 # fresh seeds, so these documents never appeared in the telemetry
 SEED_OFFSET = 10_000
+
+
+def free_gpu_memory():
+    """Return cached GPU memory to the system. Without this, PyTorch's MPS cache
+    keeps growing across documents of different lengths (6.6 -> 8.9 GB in six
+    documents), until a 16 GB Mac starts swapping and runs crawl."""
+    gc.collect()
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+    elif torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def evaluate(lm, docs, make_policy=None, max_new_tokens=40, progress=None):
@@ -28,6 +43,8 @@ def evaluate(lm, docs, make_policy=None, max_new_tokens=40, progress=None):
             records.append({"context_tokens": doc.context_tokens, "seed": doc.seed, "kind": fact.kind,
                             "answer": fact.answer, "output": out, "correct": is_correct(fact, out),
                             "doc_tokens": split, "cache_tokens": len(cache)})
+            del cache
+            free_gpu_memory()
         if progress:
             progress(len(records))
     return records
