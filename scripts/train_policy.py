@@ -19,7 +19,7 @@ import time
 import numpy as np
 
 from kvevict import learned
-from kvevict.offline import DEFAULT_MODEL, ROOT, fact_survival, load_split, pool_by_doc, select_docs
+from kvevict.offline import DEFAULT_MODEL, ROOT, fact_survival, load_split, pool_by_doc, select_docs, telemetry_dir
 
 BUDGETS = [0.1, 0.25]
 TARGETS = learned.TARGETS
@@ -62,7 +62,8 @@ def main():
     print(f"\nbest on validation: target={best['target']} depth={best['depth']} pool={best['pool']}")
 
     model = learned.train(train["X"], train["label_max"], train["doc"], best["target"], best["hidden"], best["depth"])
-    learned.save(model, CKPT, pool=best["pool"], feature_names=names)
+    model_name = json.loads((telemetry_dir() / "train.json").read_text())["model"]
+    learned.save(model, CKPT, pool=best["pool"], feature_names=names, model_name=model_name)
 
     i = {n: k for k, n in enumerate(names)}
     rand = np.random.default_rng(1).random(len(held["doc"]))
