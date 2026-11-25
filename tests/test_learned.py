@@ -1,0 +1,75 @@
+"""Checks for the learned scorer and the Learned policy."""
+import numpy as np
+import pytest
+import torch
+
+from kvevict import learned
+from kvevict.features import N_FEATURES
+from kvevict.generate import chat_prompt, generate
+from kvevict.model import load_model
+from kvevict.offline import fact_survival, pool_by_doc
+from kvevict.policies import Learned
+
+
+def synthetic(n_docs=20, n=200, seed=0):
+    """Fake telemetry where importance depends nonlinearly on two features."""
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n_docs * n, N_FEATURES)).astype(np.float32)
+    label = np.exp(2 * X[:, 0]) * (X[:, 1] > 0)
+    doc = np.repeat(np.arange(n_docs), n)
+    return X, label.astype(np.float32), doc
+
+
+def test_pool_by_doc_stays_inside_each_document():
+    score = np.array([0, 0, 9, 0, 0, 5, 0], np.float32)
+    doc = np.array([0, 0, 0, 1, 1, 1, 1])
+    assert pool_by_doc(score, doc, 3).tolist() == [0, 9, 9, 0, 5, 5, 5]   # no leak across docs
+
+
+def test_fact_survival_counts_a_fact_only_if_all_its_tokens_are_kept():
+    d = {"doc": np.zeros(10, int), "answer_of": np.array([-1] * 6 + [0, 0, 1, -1])}
+    score = np.array([0, 0, 0, 0, 0, 0, 9, 1, 8, 0], np.float32)     # keep top 2: tokens 6 and 8
+    assert fact_survival(d, score, 0.2) == 0.5                        # fact 1 kept, fact 0 lost a token
+
+
+@pytest.mark.parametrize("target", learned.TARGETS)
+def test_training_recovers_a_planted_rule(target):
+    X, label, doc = synthetic()
+    model = learned.train(X, label, doc, target=target, epochs=10, batch=128)
+    Xt, lt, _ = synthetic(n_docs=2, seed=1)
+    pred = learned.predict(model, Xt)
+    top = lt > np.quantile(lt, 0.9)
+    assert pred[top].mean() > pred[~top].mean() + 2 * pred.std() / 3
+
+
+def test_save_and_load_give_identical_scores(tmp_path):
+    X, label, doc = synthetic(n_docs=3)
+    model = learned.train(X, label, doc, epochs=1)
+    learned.save(model, tmp_path / "s.pt", pool=7)
+    loaded, ckpt = learned.load(tmp_path / "s.pt")
+    assert ckpt["pool"] == 7 and loaded.config == model.config
+    assert np.array_equal(learned.predict(model, X), learned.predict(loaded, X))
+
+
+@pytest.fixture(scope="module")
+def lm():
+    return load_model()
+
+
+def test_learned_policy_respects_budget_and_keeps_newest(lm, tmp_path):
+    X, label, doc = synthetic(n_docs=3)
+    path = tmp_path / "s.pt"
+    learned.save(learned.train(X, label, doc, epochs=1), path, pool=7, model_name=lm.name)
+    prompt = chat_prompt(lm, "Here is a long story. " * 40 + "Summarize it.")
+    split = len(lm.tokenizer(prompt).input_ids) - 10
+    policy = Learned(int(split * 0.25), checkpoint=path)
+    seen = []
+
+    def check(step, token, cache):
+        seen.append(len(cache))
+        newest = cache.next_position - 1
+        assert cache.positions[-policy.window:].tolist() == list(range(newest - policy.window + 1, newest + 1))
+
+    generate(lm, prompt, max_new_tokens=5, policy=policy, on_step=check, compress_before=split)
+    assert seen and max(seen) <= policy.budget
+    assert torch.equal(torch.tensor(seen), torch.full((len(seen),), policy.budget))

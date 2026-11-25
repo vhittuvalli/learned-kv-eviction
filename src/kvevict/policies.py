@@ -13,7 +13,12 @@ generation loop then records how much attention each cached token receives
 """
 
 
+import functools
+import pathlib
+
 import torch
+
+from kvevict.model import DEFAULT_MODEL
 
 
 def full_cache(budget_tokens):
@@ -116,12 +121,62 @@ class SnapKV:
         cache.keep(torch.cat([chosen, torch.arange(older, n)]))
 
 
+DEFAULT_CHECKPOINT = (pathlib.Path(__file__).resolve().parents[2] / "checkpoints"
+                      / DEFAULT_MODEL.split("/")[-1] / "scorer.pt")
+
+
+@functools.lru_cache(maxsize=4)
+def _load_scorer(path):
+    from transformers import AutoTokenizer
+
+    from kvevict import learned
+    model, ckpt = learned.load(path)
+    return model, ckpt, AutoTokenizer.from_pretrained(ckpt["model_name"])
+
+
+class Learned:
+    """Keep the tokens a trained scorer predicts will matter most (scripts/train_policy.py).
+
+    Each cached token is described by the features in features.py; the scorer
+    (trained on attention telemetry: what the question + answer later looked
+    at) turns them into an importance score. Scores are max-pooled over
+    neighbors (if the checkpoint says so) to keep whole facts. Like SnapKV,
+    the newest tokens are always kept, so text that has only just been read
+    (e.g. the question) is never thrown away before it can be judged.
+    """
+
+    needs_attention = True
+
+    def __init__(self, budget_tokens, checkpoint=DEFAULT_CHECKPOINT, window=32):
+        self.budget = budget_tokens
+        self.window = min(window, budget_tokens // 4)
+        self.model, ckpt, self.tokenizer = _load_scorer(str(checkpoint))
+        self.pool = ckpt.get("pool", 1)
+
+    def scores(self, cache):
+        from kvevict.features import token_features
+        with torch.no_grad():
+            s = self.model(token_features(cache, self.tokenizer))
+        if self.pool > 1:
+            s = torch.nn.functional.max_pool1d(s[None, None], self.pool, stride=1, padding=self.pool // 2)[0, 0]
+        return s
+
+    def __call__(self, cache, step):
+        n = len(cache)
+        if n <= self.budget:
+            return
+        older = n - self.window
+        chosen = torch.topk(self.scores(cache)[:older], self.budget - self.window).indices
+        cache.keep(torch.cat([chosen, torch.arange(older, n)]))
+
+
 POLICIES = {
     "full": full_cache,
     "sliding_window": SlidingWindow,
     "streaming_llm": StreamingLLM,
     "h2o": H2O,
     "snapkv": SnapKV,
+    "learned": Learned,
 }
 
 

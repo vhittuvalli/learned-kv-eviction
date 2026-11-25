@@ -15,7 +15,6 @@ Also reports each feature's rank correlation with the label.
 Usage: .venv/bin/python scripts/explore_telemetry.py
 """
 import json
-import pathlib
 
 import matplotlib
 
@@ -23,17 +22,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-MODEL = "Qwen2.5-0.5B-Instruct"
-DATA = ROOT / "data" / "telemetry" / MODEL
-OUT = ROOT / "results" / "telemetry" / MODEL
+from kvevict.offline import DEFAULT_MODEL, ROOT, fact_survival, load_split as load
+
+OUT = ROOT / "results" / "telemetry" / DEFAULT_MODEL
 BUDGETS = [0.1, 0.25]
-
-
-def load(split):
-    d = dict(np.load(DATA / f"{split}.npz"))
-    names = json.loads((DATA / f"{split}.json").read_text())["feature_names"]
-    return d, names
 
 
 def ranks(x):
@@ -44,21 +36,6 @@ def ranks(x):
 
 def spearman(x, y):
     return np.corrcoef(ranks(x), ranks(y))[0, 1]
-
-
-def fact_survival(d, score, budget):
-    """Mean over facts of: were all of the fact's answer tokens in the top `budget`?"""
-    survived, total = 0, 0
-    for doc in np.unique(d["doc"]):
-        m = d["doc"] == doc
-        s, ans = score[m], d["answer_of"][m]
-        k = max(1, int(budget * m.sum()))
-        kept = np.zeros(m.sum(), bool)
-        kept[np.argsort(-s, kind="stable")[:k]] = True
-        for j in np.unique(ans[ans >= 0]):
-            survived += kept[ans == j].all()
-            total += 1
-    return survived / total
 
 
 def per_doc_spearman(d, x):
