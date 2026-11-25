@@ -81,3 +81,17 @@ def test_scorer_on_a_feature_subset_ignores_other_columns():
     X2 = X.copy()
     X2[:, [2, 3, 4]] = 123.0
     assert np.array_equal(learned.predict(model, X), learned.predict(model, X2))
+
+
+def test_scorer_without_attention_features_turns_tracking_off(lm, tmp_path):
+    from kvevict.features import ATTENTION_FEATURES, FEATURE_NAMES
+    X, label, doc = synthetic(n_docs=3)
+    cols = [i for i, n in enumerate(FEATURE_NAMES) if n not in ATTENTION_FEATURES]
+    path = tmp_path / "lite.pt"
+    learned.save(learned.train(X, label, doc, epochs=1, columns=cols), path, pool=7, model_name=lm.name)
+    prompt = chat_prompt(lm, "Here is a long story. " * 40 + "Summarize it.")
+    split = len(lm.tokenizer(prompt).input_ids) - 10
+    policy = Learned(int(split * 0.25), checkpoint=path)
+    assert not policy.needs_attention
+    _, cache = generate(lm, prompt, max_new_tokens=3, policy=policy, compress_before=split)
+    assert not cache.attn and len(cache) == policy.budget
