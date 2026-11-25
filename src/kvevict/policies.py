@@ -121,8 +121,9 @@ class SnapKV:
         cache.keep(torch.cat([chosen, torch.arange(older, n)]))
 
 
-DEFAULT_CHECKPOINT = (pathlib.Path(__file__).resolve().parents[2] / "checkpoints"
-                      / DEFAULT_MODEL.split("/")[-1] / "scorer.pt")
+CHECKPOINT_DIR = pathlib.Path(__file__).resolve().parents[2] / "checkpoints" / DEFAULT_MODEL.split("/")[-1]
+DEFAULT_CHECKPOINT = CHECKPOINT_DIR / "scorer.pt"
+LITE_CHECKPOINT = CHECKPOINT_DIR / "scorer_lite.pt"      # trained without attention features
 
 
 @functools.lru_cache(maxsize=4)
@@ -143,15 +144,19 @@ class Learned:
     neighbors (if the checkpoint says so) to keep whole facts. Like SnapKV,
     the newest tokens are always kept, so text that has only just been read
     (e.g. the question) is never thrown away before it can be judged.
+
+    Attention is only tracked if the scorer uses attention features; a scorer
+    trained without them (LITE_CHECKPOINT) runs on the fast attention path.
     """
 
-    needs_attention = True
-
     def __init__(self, budget_tokens, checkpoint=DEFAULT_CHECKPOINT, window=32):
+        from kvevict.features import ATTENTION_FEATURES, FEATURE_NAMES
         self.budget = budget_tokens
         self.window = min(window, budget_tokens // 4)
         self.model, ckpt, self.tokenizer = _load_scorer(str(checkpoint))
         self.pool = ckpt.get("pool", 1)
+        used = {FEATURE_NAMES[i] for i in self.model.config["columns"]}
+        self.needs_attention = bool(used & set(ATTENTION_FEATURES))
 
     def scores(self, cache):
         from kvevict.features import token_features
@@ -177,6 +182,7 @@ POLICIES = {
     "h2o": H2O,
     "snapkv": SnapKV,
     "learned": Learned,
+    "learned_lite": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT),
 }
 
 
