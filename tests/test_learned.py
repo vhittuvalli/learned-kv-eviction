@@ -73,3 +73,11 @@ def test_learned_policy_respects_budget_and_keeps_newest(lm, tmp_path):
     generate(lm, prompt, max_new_tokens=5, policy=policy, on_step=check, compress_before=split)
     assert seen and max(seen) <= policy.budget
     assert torch.equal(torch.tensor(seen), torch.full((len(seen),), policy.budget))
+
+
+def test_scorer_on_a_feature_subset_ignores_other_columns():
+    X, label, doc = synthetic(n_docs=3)
+    model = learned.train(X, label, doc, epochs=1, columns=[0, 1, 5])
+    X2 = X.copy()
+    X2[:, [2, 3, 4]] = 123.0
+    assert np.array_equal(learned.predict(model, X), learned.predict(model, X2))

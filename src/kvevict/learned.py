@@ -13,7 +13,9 @@ half of all attention), so we compare several TARGETS, all derived from it:
     top      classification: is the token in its document's top 10% by label?
 
 Features are standardized with the training mean/std, which are saved with
-the weights so the policy sees exactly the same inputs.
+the weights so the policy sees exactly the same inputs. A scorer can use a
+subset of the features (`columns`); it always takes the full feature matrix
+and picks its own columns.
 """
 import pathlib
 
@@ -26,21 +28,23 @@ TOP_FRACTION = 0.1
 
 
 class Scorer(nn.Module):
-    def __init__(self, n_features, hidden=64, depth=2):
+    def __init__(self, n_features, hidden=64, depth=2, columns=None):
         super().__init__()
-        layers, width = [], n_features
+        columns = list(range(n_features)) if columns is None else list(columns)
+        layers, width = [], len(columns)
         for _ in range(depth):
             layers += [nn.Linear(width, hidden), nn.ReLU()]
             width = hidden
         layers.append(nn.Linear(width, 1))
         self.net = nn.Sequential(*layers)
-        self.register_buffer("mean", torch.zeros(n_features))
-        self.register_buffer("std", torch.ones(n_features))
-        self.config = {"n_features": n_features, "hidden": hidden, "depth": depth}
+        self.register_buffer("columns", torch.tensor(columns, dtype=torch.long))
+        self.register_buffer("mean", torch.zeros(len(columns)))
+        self.register_buffer("std", torch.ones(len(columns)))
+        self.config = {"n_features": n_features, "hidden": hidden, "depth": depth, "columns": columns}
 
     def forward(self, x):
         """x: (n, n_features) raw features -> (n,) importance scores (higher = keep)."""
-        return self.net((x - self.mean) / self.std).squeeze(-1)
+        return self.net((x[:, self.columns] - self.mean) / self.std).squeeze(-1)
 
 
 def doc_rank(label, doc):
@@ -64,14 +68,15 @@ def make_target(kind, label, doc):
     raise ValueError(kind)
 
 
-def train(X, label, doc, target="rank", hidden=64, depth=2, epochs=8, batch=1024, lr=2e-3, seed=0):
+def train(X, label, doc, target="rank", hidden=64, depth=2, epochs=8, batch=1024, lr=2e-3, seed=0,
+          columns=None):
     """Fit a Scorer on telemetry arrays. Returns the trained model (CPU, eval mode)."""
     torch.manual_seed(seed)
     X = torch.as_tensor(X, dtype=torch.float32)
     y = torch.as_tensor(make_target(target, label, doc))
-    model = Scorer(X.shape[1], hidden, depth)
-    model.mean.copy_(X.mean(0))
-    model.std.copy_(X.std(0).clamp(min=1e-6))
+    model = Scorer(X.shape[1], hidden, depth, columns)
+    model.mean.copy_(X[:, model.columns].mean(0))
+    model.std.copy_(X[:, model.columns].std(0).clamp(min=1e-6))
     model.config["target"] = target
     loss_fn = nn.BCEWithLogitsLoss() if target == "top" else nn.MSELoss()
     opt = torch.optim.Adam(model.parameters(), lr=lr)
@@ -101,7 +106,10 @@ def save(model, path, **extra):
 def load(path):
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     cfg = ckpt["config"]
-    model = Scorer(cfg["n_features"], cfg["hidden"], cfg["depth"])
+    if "columns" not in cfg:                       # checkpoints saved before columns existed
+        cfg["columns"] = list(range(cfg["n_features"]))
+        ckpt["state"]["columns"] = torch.tensor(cfg["columns"])
+    model = Scorer(cfg["n_features"], cfg["hidden"], cfg["depth"], cfg["columns"])
     model.load_state_dict(ckpt["state"])
     model.config = cfg
     return model.eval(), ckpt
