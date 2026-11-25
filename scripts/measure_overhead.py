@@ -24,7 +24,7 @@ import time
 import torch
 
 from kvevict.cache_utils import cache_bytes
-from kvevict.fact_eval import SEED_OFFSET
+from kvevict.fact_eval import SEED_OFFSET, free_gpu_memory
 from kvevict.generate import generate
 from kvevict.model import DEFAULT_MODEL, load_model
 from kvevict.needle import load_haystack
@@ -70,13 +70,16 @@ def measure(lm, prompt, split, make, new_tokens):
     t0 = time.perf_counter()
     _, cache = generate(lm, prompt, new_tokens, policy=policy, on_step=on_step, compress_before=split)
     gaps = [b - a for a, b in zip(stamps, stamps[1:])]
+    size_mb, n_cached = cache_bytes(cache) / 2**20, len(cache)
+    del cache
+    free_gpu_memory()
     return {
         "prefill_ms": 1e3 * (stamps[0] - t0),
         "policy_ms": 1e3 * (policy.seconds if policy else 0.0),
         "decode_ms": 1e3 * statistics.median(gaps) if gaps else float("nan"),
         "new_tokens": len(stamps),
-        "cache_mb": cache_bytes(cache) / 2**20,
-        "cache_tokens": len(cache),
+        "cache_mb": size_mb,
+        "cache_tokens": n_cached,
     }
 
 
