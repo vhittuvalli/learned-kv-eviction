@@ -113,3 +113,26 @@ def test_batched_eviction_stays_under_budget_and_scores_rarely(lm, tmp_path):
         sizes[slack] = (policy.n_evictions, len(seen))
     (every, n0), (batched, n1) = sizes[0], sizes[32]
     assert every >= n0 and batched <= 3, (sizes, "batched should score about once per `slack` tokens")
+
+
+def test_context_neighbors_never_cross_documents():
+    model = learned.Scorer(1, columns=[0], context=1)
+    x = torch.tensor([[1.0], [2.0], [3.0], [4.0]])
+    z = model.inputs(x, doc=np.array([0, 0, 1, 1]))          # columns: self, token before, token after
+    assert z.tolist() == [[1, 0, 2], [2, 1, 0], [3, 0, 4], [4, 3, 0]]
+
+
+def test_context_scorer_learns_a_rule_about_the_previous_token():
+    """Importance is set by the PREVIOUS token's feature: impossible without context."""
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(4000, N_FEATURES)).astype(np.float32)
+    doc = np.repeat(np.arange(20), 200)
+    label = np.zeros(4000, np.float32)
+    label[1:] = (X[:-1, 0] > 1) * 10.0
+    label[np.r_[0, np.where(np.diff(doc))[0] + 1]] = 0        # first token of a doc has no predecessor
+    survival = {}
+    for context in (0, 1):
+        model = learned.train(X, label, doc, target="log", context=context, epochs=10, batch=128)
+        survival[context] = fact_survival({"doc": doc, "answer_of": np.where(label > 0, 0, -1)},
+                                          learned.predict(model, X, doc), 0.2)
+    assert survival[1] > 0.9 and survival[0] < 0.5
