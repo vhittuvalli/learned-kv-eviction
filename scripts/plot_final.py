@@ -32,6 +32,8 @@ STYLE = {
     "streaming_llm": ("StreamingLLM", "#e87ba4", "v"),
 }
 FULL = ("full cache", "#8a8a85")
+# only in the overhead chart: learned_lite before batched eviction (same color, dotted)
+UNBATCHED = ("learned (lite), evict every token", "#2a78d6", "o")
 INK, MUTED, GRID = "#1f1f1e", "#6b6a65", "#e6e5e0"
 
 
@@ -136,13 +138,15 @@ def overhead():
     panels = [("prefill_ms", "reading the prompt (ms)"), ("decode_ms", "time per generated token (ms)"),
               ("cache_mb", "KV cache size (MB)")]
     for ax, (key, title) in zip(axes, panels):
-        for name in ["full"] + list(STYLE):
+        for name in ["full"] + list(STYLE) + ["learned_lite_unbatched"]:
             pts = sorted((r["context_tokens"], r[key]) for r in rows if r["policy"] == name)
             if not pts:
                 continue
-            label, color, marker = (FULL[0], FULL[1], "x") if name == "full" else STYLE[name]
+            label, color, marker = ((FULL[0], FULL[1], "x") if name == "full" else
+                                    UNBATCHED if name == "learned_lite_unbatched" else STYLE[name])
+            dashes = {"full": "--", "learned_lite_unbatched": ":"}.get(name, "-")
             ax.plot(*zip(*pts), color=color, marker=marker, markersize=7, linewidth=2, label=label,
-                    linestyle="--" if name == "full" else "-")
+                    linestyle=dashes, markerfacecolor="white" if name == "learned_lite_unbatched" else color)
         xs = sorted({r["context_tokens"] for r in rows})
         ax.set_xscale("log")
         ax.set_xticks(xs, [f"{x // 1000}k" for x in xs])
