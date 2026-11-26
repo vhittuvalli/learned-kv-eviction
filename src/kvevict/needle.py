@@ -17,6 +17,15 @@ from dataclasses import dataclass
 DATA = pathlib.Path(__file__).resolve().parents[2] / "data"
 NEEDLE = "The special magic number is {value}."
 QUESTION = "What is the special magic number mentioned in the text above? Answer with just the number."
+# (needle, question) pairs. "classic" is the standard test, but its sentence is also
+# one of the learned scorer's TRAINING templates, which flatters the learned policies.
+# "unseen" uses wording that appears in no fact template (train or held-out).
+NEEDLES = {
+    "classic": (NEEDLE, QUESTION),
+    "unseen": ("The combination for the attic lock is {value}.",
+               "What is the combination for the attic lock mentioned in the text above? "
+               "Answer with just the number."),
+}
 
 
 @dataclass
@@ -26,6 +35,7 @@ class NeedleCase:
     seed: int
     answer: str
     prompt: str          # full chat-formatted prompt, ready for the model
+    question: str = QUESTION
 
 
 def load_haystack():
@@ -49,20 +59,21 @@ def _insert_at_depth(passage, needle, depth):
     return passage[:cut] + needle + " " + passage[cut:]
 
 
-def make_case(lm, context_tokens, depth, seed, haystack=None):
+def make_case(lm, context_tokens, depth, seed, haystack=None, style="classic"):
     rng = random.Random(f"{context_tokens}-{depth}-{seed}")
     haystack = haystack if haystack is not None else load_haystack()
+    needle, question = NEEDLES[style]
     answer = str(rng.randint(100000, 999999))
     passage = _passage(lm.tokenizer, haystack, context_tokens, rng)
-    document = _insert_at_depth(passage, NEEDLE.format(value=answer), depth)
-    msgs = [{"role": "user", "content": f"{document}\n\n{QUESTION}"}]
+    document = _insert_at_depth(passage, needle.format(value=answer), depth)
+    msgs = [{"role": "user", "content": f"{document}\n\n{question}"}]
     prompt = lm.tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-    return NeedleCase(context_tokens, depth, seed, answer, prompt)
+    return NeedleCase(context_tokens, depth, seed, answer, prompt, question)
 
 
-def make_cases(lm, lengths, depths, seeds):
+def make_cases(lm, lengths, depths, seeds, style="classic"):
     haystack = load_haystack()
-    return [make_case(lm, n, d, s, haystack) for n in lengths for d in depths for s in seeds]
+    return [make_case(lm, n, d, s, haystack, style) for n in lengths for d in depths for s in seeds]
 
 
 def is_correct(case, output):
@@ -76,7 +87,7 @@ SCENARIOS = ("question_first", "question_after")
 def question_start(lm, case):
     """Token index where the question begins (everything before it is the document)."""
     enc = lm.tokenizer(case.prompt, return_offsets_mapping=True)
-    q_char = case.prompt.rindex(QUESTION)
+    q_char = case.prompt.rindex(case.question)
     return next(i for i, (a, b) in enumerate(enc["offset_mapping"]) if b > q_char)
 
 
@@ -94,6 +105,7 @@ def evaluate(lm, cases, make_policy=None, max_new_tokens=12, progress=None, scen
     of the whole prompt in question_first mode (they differ by ~25 tokens).
     Returns one result dict per case.
     """
+    from kvevict.fact_eval import free_gpu_memory
     from kvevict.generate import generate
 
     assert scenario in SCENARIOS
@@ -109,6 +121,8 @@ def evaluate(lm, cases, make_policy=None, max_new_tokens=12, progress=None, scen
             "prompt_tokens": n_prompt, "cache_tokens": len(cache),
             "answer": case.answer, "output": output.strip(), "correct": is_correct(case, output),
         })
+        del cache
+        free_gpu_memory()
         if progress:
             progress(i + 1, len(cases), results[-1])
     return results

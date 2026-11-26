@@ -176,12 +176,13 @@ def ablation():
     ax.invert_yaxis()
     ax.set_xlim(0, 100)
     ax.set_xlabel("held-out facts kept (%), mean of 3 training runs", color=INK)
-    ax.set_title("Feature ablation: what the learned scorer relies on", fontsize=11, color=INK, loc="left")
+    ax.set_title("Feature ablation: what the learned scorer relies on\n"
+                 "(scorer sees each token and 4 neighbors on each side)", fontsize=11, color=INK, loc="left")
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
     ax.grid(axis="x", color=GRID)
     ax.set_axisbelow(True)
-    ax.legend(frameon=False, fontsize=9, loc="lower right")
+    ax.legend(frameon=False, fontsize=9, loc="center right", bbox_to_anchor=(1, 0.38))   # beside the short bars
     return fig
 
 

@@ -1,6 +1,7 @@
 """Which features does the learned scorer depend on?
 
-Retrains the scorer (same settings as the saved checkpoint) with one group of
+Retrains the scorer (same settings as the saved checkpoint, including how many
+neighboring tokens it sees) with one group of
 features REMOVED, or with ONLY that group, and measures fact survival on the
 held-out templates. Each setting is trained with 3 seeds; we report mean and
 spread, which also shows how much results vary between training runs.
@@ -47,15 +48,16 @@ def main():
         settings[f"only {g}"] = cols
 
     results = {}
-    print(f"held-out fact survival, mean +- std over {len(SEEDS)} training seeds\n")
+    print(f"held-out fact survival, mean +- std over {len(SEEDS)} training seeds "
+          f"(context {cfg.get('context', 0)}, pool {pool})\n")
     print(f"  {'features':26s} {'keep 10%':>13s} {'keep 25%':>13s}")
     for label, cols in settings.items():
         idx = [names.index(c) for c in cols]
         runs = {b: [] for b in BUDGETS}
         for seed in SEEDS:
             model = learned.train(train["X"][:, idx], train["label_max"], train["doc"], cfg["target"],
-                                  cfg["hidden"], cfg["depth"], seed=seed)
-            score = pool_by_doc(learned.predict(model, held["X"][:, idx]), held["doc"], pool)
+                                  cfg["hidden"], cfg["depth"], seed=seed, context=cfg.get("context", 0))
+            score = pool_by_doc(learned.predict(model, held["X"][:, idx], held["doc"]), held["doc"], pool)
             for b in BUDGETS:
                 runs[b].append(fact_survival(held, score, b))
         results[label] = {str(b): {"mean": float(np.mean(v)), "std": float(np.std(v)), "runs": v}

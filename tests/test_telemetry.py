@@ -46,3 +46,14 @@ def test_collect_document(lm):
 def test_train_and_heldout_objects_never_overlap():
     from kvevict.tasks import OBJECTS, TRAIN_OBJECTS
     assert not set(OBJECTS) & set(TRAIN_OBJECTS)
+
+
+def test_unseen_needle_is_in_no_fact_template(lm):
+    from kvevict import needle
+    sentence, question = needle.NEEDLES["unseen"]
+    templates = {s for _, s, _ in TRAIN_TEMPLATES + HELDOUT_TEMPLATES}
+    assert sentence.replace("{value}", "{v}") not in templates
+    case = needle.make_case(lm, 300, 0.5, seed=0, style="unseen")
+    assert sentence.format(value=case.answer) in case.prompt
+    q = needle.question_start(lm, case)
+    assert lm.tokenizer.decode(lm.tokenizer(case.prompt).input_ids[q:]).lstrip().startswith("What is the combination")
