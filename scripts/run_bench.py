@@ -6,7 +6,8 @@ Usage:
     .venv/bin/python scripts/run_bench.py --policy full --quick
 
 Results are saved to results/<model>/<policy>_b<budget>.json
-(with a _qafter suffix for --scenario question_after)
+(with a _qafter suffix for --scenario question_after; --needle unseen results go
+in results/<model>/needle_unseen/)
 """
 import argparse
 import json
@@ -33,6 +34,8 @@ p.add_argument("--ppl-targets", type=int, default=256)
 p.add_argument("--scenario", default="question_first", choices=needle.SCENARIOS,
                help="question_after: compress the cache before the question is read "
                     "(needle only; perplexity has no question, so it is skipped)")
+p.add_argument("--needle", default="classic", choices=list(needle.NEEDLES),
+               help="unseen: a needle sentence that is in no training template (fair to learned policies)")
 p.add_argument("--quick", action="store_true", help="small run for testing the pipeline")
 args = p.parse_args()
 
@@ -42,15 +45,17 @@ budgets = [1.0] if args.policy == "full" else args.budgets
 
 lm = load_model(args.model)
 out_dir = ROOT / "results" / args.model.split("/")[-1]
+if args.needle != "classic":
+    out_dir = out_dir / f"needle_{args.needle}"
 out_dir.mkdir(parents=True, exist_ok=True)
 
-cases = needle.make_cases(lm, args.lengths, args.depths, range(args.seeds))
+cases = needle.make_cases(lm, args.lengths, args.depths, range(args.seeds), style=args.needle)
 passages = perplexity.load_passages(lm, args.ppl_passages, args.ppl_context + args.ppl_targets)
 
 for budget in budgets:
     t0 = time.time()
     make_policy = policy_factory(args.policy, budget)
-    print(f"\n=== {args.policy} @ budget {budget:.0%} on {lm.name} ({args.scenario}) ===")
+    print(f"\n=== {args.policy} @ budget {budget:.0%} on {lm.name} ({args.scenario}, {args.needle} needle) ===")
 
     needle_results = needle.evaluate(lm, cases, make_policy, scenario=args.scenario)
     acc = {}
