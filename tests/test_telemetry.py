@@ -41,3 +41,8 @@ def test_collect_document(lm):
     # the future (question + answer) should look at the answer tokens far more than at a typical token
     answer_tokens = r["answer_of"] >= 0
     assert np.median(r["label_max"][answer_tokens]) > 5 * np.median(r["label_max"])
+
+
+def test_train_and_heldout_objects_never_overlap():
+    from kvevict.tasks import OBJECTS, TRAIN_OBJECTS
+    assert not set(OBJECTS) & set(TRAIN_OBJECTS)

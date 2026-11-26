@@ -59,8 +59,8 @@ def accuracy_vs_budget(runs):
     fig, ax = plt.subplots(figsize=(7.5, 4.5))
     full = runs["full"][1.0]
     ax.axhline(100 * full["accuracy"], color=FULL[1], linestyle="--", linewidth=1.5)
-    ax.text(0.45, 100 * full["accuracy"] + 2, f"{FULL[0]} ({full['accuracy']:.0%})", color=MUTED, fontsize=9,
-            ha="center", transform=ax.get_yaxis_transform())
+    ax.text(0.45, 100 * full["accuracy"] - 2, f"{FULL[0]} ({full['accuracy']:.0%})", color=MUTED, fontsize=9,
+            ha="center", va="top", transform=ax.get_yaxis_transform())
     for name, (label, color, marker) in STYLE.items():
         if name not in runs:
             continue
