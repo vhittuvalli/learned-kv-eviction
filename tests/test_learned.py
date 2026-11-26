@@ -95,3 +95,21 @@ def test_scorer_without_attention_features_turns_tracking_off(lm, tmp_path):
     assert not policy.needs_attention
     _, cache = generate(lm, prompt, max_new_tokens=3, policy=policy, compress_before=split)
     assert not cache.attn and len(cache) == policy.budget
+
+
+def test_batched_eviction_stays_under_budget_and_scores_rarely(lm, tmp_path):
+    X, label, doc = synthetic(n_docs=3)
+    path = tmp_path / "s.pt"
+    learned.save(learned.train(X, label, doc, epochs=1), path, pool=7, model_name=lm.name)
+    prompt = chat_prompt(lm, "Here is a long story. " * 80 + "Summarize it.")
+    split = len(lm.tokenizer(prompt).input_ids) - 10
+    sizes = {}
+    for slack in (0, 32):
+        policy = Learned(int(split * 0.5), checkpoint=path, slack=slack)
+        seen = []
+        generate(lm, prompt, max_new_tokens=40, policy=policy, compress_before=split,
+                 on_step=lambda step, token, cache: seen.append(len(cache)))
+        assert max(seen) <= policy.budget
+        sizes[slack] = (policy.n_evictions, len(seen))
+    (every, n0), (batched, n1) = sizes[0], sizes[32]
+    assert every >= n0 and batched <= 3, (sizes, "batched should score about once per `slack` tokens")
