@@ -85,7 +85,7 @@ def measure(lm, prompt, split, make, new_tokens):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--policies", nargs="+", default=["full", "streaming_llm", "h2o", "snapkv", "learned", "learned_lite"],
+    p.add_argument("--policies", nargs="+", default=["full", "streaming_llm", "h2o", "snapkv", "learned", "learned_lite", "learned_lite_unbatched"],
                    choices=list(POLICIES))
     p.add_argument("--budget", type=float, default=0.1)
     p.add_argument("--lengths", type=int, nargs="+", default=[1000, 2000, 4000, 8000])

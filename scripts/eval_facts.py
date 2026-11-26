@@ -22,7 +22,7 @@ from kvevict.tasks import make_document
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 p = argparse.ArgumentParser()
-p.add_argument("--policies", nargs="+", default=["full", "streaming_llm", "h2o", "snapkv", "learned", "learned_lite"],
+p.add_argument("--policies", nargs="+", default=["full", "streaming_llm", "h2o", "snapkv", "learned", "learned_lite", "learned_lite_unbatched"],
                choices=list(POLICIES))
 p.add_argument("--budgets", type=float, nargs="+", default=[0.25, 0.1])
 p.add_argument("--split", default="heldout", choices=["train", "heldout"])
