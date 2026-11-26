@@ -19,8 +19,14 @@ from kvevict.needle import load_haystack, _passage
 SYLLABLES = ["bran", "cor", "dell", "fen", "gar", "hol", "kes", "lor", "mar", "nev",
              "orr", "pell", "quin", "ros", "tal", "vor", "wick", "yar", "zan", "bel"]
 TOWN_ENDS = ["ford", "wick", "by", "stead", "mere", "holt", "ton", "ham"]
+# objects used in HELDOUT documents (and, before Stage 8, in training too)
 OBJECTS = ["blue porcelain vase", "grandfather clock", "brass telescope", "old sea chest",
            "walnut writing desk", "silver tea urn", "painted harpsichord", "stone birdbath"]
+# objects used only in TRAIN documents, so a better held-out score means the scorer
+# learned the pattern, not the answers
+TRAIN_OBJECTS = ["oak wardrobe", "copper kettle", "leather hatbox", "carved music box",
+                 "wicker picnic basket", "marble fireplace", "velvet armchair", "tin biscuit box",
+                 "linen cupboard", "rosewood piano", "glass display cabinet", "iron coal scuttle"]
 MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August",
           "September", "October", "November", "December"]
 
@@ -37,6 +43,7 @@ VALUES = {
     "date": lambda rng: f"the {rng.randint(2, 28)}th of {rng.choice(MONTHS)}",
     "object": lambda rng: rng.choice(OBJECTS),
 }
+TRAIN_VALUES = {**VALUES, "object": lambda rng: rng.choice(TRAIN_OBJECTS)}
 
 # (kind, statement, question)
 TRAIN_TEMPLATES = [
@@ -48,6 +55,11 @@ TRAIN_TEMPLATES = [
     ("object", "The key to the old cellar is hidden inside the {v}.", "Where is the key to the old cellar hidden?"),
     ("number", "Mr. Hale's account number at the bank is {v}.", "What is Mr. Hale's account number at the bank?"),
     ("name", "The parcel from London was delivered by a man called {v}.", "Who delivered the parcel from London?"),
+    # Stage 8: more facts whose answer is a plain lowercase phrase (held-out objects were the main misses)
+    ("object", "The spare key is kept in the {v}.", "Where is the spare key kept?"),
+    ("object", "The old map was rolled up inside the {v}.", "Where was the old map rolled up?"),
+    ("object", "Mrs. Fairley's jewels are locked in the {v}.", "Where are Mrs. Fairley's jewels locked?"),
+    ("object", "The stolen letters were tucked behind the {v}.", "Where were the stolen letters tucked?"),
 ]
 HELDOUT_TEMPLATES = [
     ("number", "Remember this figure for later: {v}.", "What figure were you asked to remember?"),
@@ -98,8 +110,9 @@ def make_document(tokenizer, split, context_tokens, seed, haystack=None, max_fac
     n_facts = rng.randint(1, max_facts)
     templates = rng.sample(SPLITS[split], n_facts)
     facts = []
+    values = TRAIN_VALUES if split == "train" else VALUES
     for kind, statement, question in templates:
-        value = VALUES[kind](rng)
+        value = values[kind](rng)
         facts.append(Fact(kind, statement.format(v=value), question, value))
     passage = _passage(tokenizer, haystack, context_tokens, rng)
     document = _insert_sentences(passage, [f.statement for f in facts], rng)
