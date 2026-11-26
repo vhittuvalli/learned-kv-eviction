@@ -1,0 +1,127 @@
+"""Real-text test: question answering from LongBench (Bai et al., 2023).
+
+Our fact documents are generated, with facts in a few fixed styles. LongBench
+asks real questions about real documents, so it checks whether the policies
+(and the learned scorer, trained only on generated documents) still work.
+
+We use English QA tasks whose documents fit in 8k tokens:
+    qasper            questions about NLP research papers
+    multifieldqa_en   questions about documents from many fields
+    2wikimqa          multi-hop questions over several Wikipedia passages
+
+Prompts are LongBench's own. As in the fact benchmark, the cache is compressed
+after the document and BEFORE the closing instruction + question is read
+(question_after), and the budget is a fraction of the tokens before that point.
+
+Scoring is LongBench's QA F1: word overlap between the model's answer and the
+best-matching reference answer, after lower-casing and removing punctuation
+and articles (0 = no overlap, 1 = exact match).
+"""
+import collections
+import json
+import pathlib
+import re
+import string
+import zipfile
+
+from kvevict.fact_eval import free_gpu_memory
+from kvevict.generate import generate
+
+DATA = pathlib.Path(__file__).resolve().parents[2] / "data" / "longbench"
+TASKS = ("qasper", "multifieldqa_en", "2wikimqa")
+
+# LongBench prompts (from its config/dataset2prompt.json), split at the compression
+# point: HEAD + context is the document; TAIL holds the closing instruction + question.
+_QASPER_RULES = ("as concisely as you can, using a single phrase or sentence if possible. If the question "
+                 "cannot be answered based on the information in the article, write \"unanswerable\". If the "
+                 "question is a yes/no question, answer \"yes\", \"no\", or \"unanswerable\". "
+                 "Do not provide any explanation.")
+PROMPTS = {
+    "qasper": (
+        f"You are given a scientific article and a question. Answer the question {_QASPER_RULES}\n\nArticle: ",
+        f"\n\n Answer the question based on the above article {_QASPER_RULES}\n\nQuestion: {{input}}\n\nAnswer:"),
+    "multifieldqa_en": (
+        "Read the following text and answer briefly.\n\n",
+        "\n\nNow, answer the following question based on the above text, only give me the answer and do not "
+        "output any other words.\n\nQuestion: {input}\nAnswer:"),
+    "2wikimqa": (
+        "Answer the question based on the given passages. Only give me the answer and do not output any other "
+        "words.\n\nThe following are given passages.\n",
+        "\n\nAnswer the question based on the given passages. Only give me the answer and do not output any "
+        "other words.\n\nQuestion: {input}\nAnswer:"),
+}
+MAX_NEW_TOKENS = {"qasper": 128, "multifieldqa_en": 64, "2wikimqa": 32}   # LongBench's settings
+
+
+def download():
+    """Extract LongBench's English QA files into data/longbench/ (once)."""
+    from huggingface_hub import hf_hub_download
+    DATA.mkdir(parents=True, exist_ok=True)
+    if all((DATA / f"{t}.jsonl").exists() for t in TASKS):
+        return
+    with zipfile.ZipFile(hf_hub_download("THUDM/LongBench", "data.zip", repo_type="dataset")) as z:
+        for t in TASKS:
+            (DATA / f"{t}.jsonl").write_bytes(z.read(f"data/{t}.jsonl"))
+
+
+def load_examples(tokenizer, task, n, max_tokens=8000):
+    """The first n examples (in file order) whose document fits in max_tokens."""
+    download()
+    out = []
+    for line in (DATA / f"{task}.jsonl").open():
+        ex = json.loads(line)
+        if len(tokenizer(ex["context"]).input_ids) <= max_tokens:
+            ex["task"] = task
+            out.append(ex)
+            if len(out) == n:
+                break
+    return out
+
+
+def build_prompt(tokenizer, ex):
+    """Chat-formatted prompt and the token index where the question part begins."""
+    head, tail = PROMPTS[ex["task"]]
+    tail = tail.format(input=ex["input"])
+    msgs = [{"role": "user", "content": head + ex["context"] + tail}]
+    prompt = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+    tail_char = prompt.rindex(tail)
+    enc = tokenizer(prompt, return_offsets_mapping=True)
+    split = next(i for i, (a, b) in enumerate(enc["offset_mapping"]) if b > tail_char)
+    return prompt, split
+
+
+def normalize(text):
+    text = text.lower()
+    text = "".join(ch for ch in text if ch not in set(string.punctuation))
+    text = re.sub(r"\b(a|an|the)\b", " ", text)
+    return " ".join(text.split())
+
+
+def f1(prediction, reference):
+    p, r = normalize(prediction).split(), normalize(reference).split()
+    common = sum((collections.Counter(p) & collections.Counter(r)).values())
+    if common == 0:
+        return 0.0
+    precision, recall = common / len(p), common / len(r)
+    return 2 * precision * recall / (precision + recall)
+
+
+def score(prediction, answers):
+    """LongBench QA F1: best match over the reference answers."""
+    return max(f1(prediction, a) for a in answers)
+
+
+def evaluate(lm, examples, make_policy=None, progress=None):
+    """One record per example."""
+    records = []
+    for i, ex in enumerate(examples):
+        prompt, split = build_prompt(lm.tokenizer, ex)
+        policy = make_policy(split) if make_policy else None
+        out, cache = generate(lm, prompt, MAX_NEW_TOKENS[ex["task"]], policy=policy, compress_before=split)
+        records.append({"task": ex["task"], "id": ex["_id"], "doc_tokens": split, "cache_tokens": len(cache),
+                        "answers": ex["answers"], "output": out.strip(), "f1": score(out, ex["answers"])})
+        del cache
+        free_gpu_memory()
+        if progress:
+            progress(i + 1, len(examples))
+    return records
