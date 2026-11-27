@@ -7,7 +7,7 @@ from kvevict import learned
 from kvevict.features import N_FEATURES
 from kvevict.generate import chat_prompt, generate
 from kvevict.model import load_model
-from kvevict.offline import fact_survival, pool_by_doc
+from kvevict.offline import attention_recall, fact_survival, pool_by_doc
 from kvevict.policies import Learned
 
 
@@ -136,3 +136,10 @@ def test_context_scorer_learns_a_rule_about_the_previous_token():
         survival[context] = fact_survival({"doc": doc, "answer_of": np.where(label > 0, 0, -1)},
                                           learned.predict(model, X, doc), 0.2)
     assert survival[1] > 0.9 and survival[0] < 0.5
+
+
+def test_attention_recall_ignores_sinks_and_measures_kept_label_mass():
+    d = {"doc": np.zeros(20, int), "label_max": np.array([100.0] * 4 + [3, 1] + [0] * 14)}
+    perfect = np.array([0] * 4 + [9, 8] + [0] * 14, np.float32)
+    assert attention_recall(d, perfect, 0.3) == 1.0          # keep 6: 4 sinks' slots + the 2 labeled tokens
+    assert attention_recall(d, perfect, 0.25) == 0.75        # room for 1 after sinks: keeps the 3 of 4

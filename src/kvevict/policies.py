@@ -124,6 +124,9 @@ class SnapKV:
 CHECKPOINT_DIR = pathlib.Path(__file__).resolve().parents[2] / "checkpoints" / DEFAULT_MODEL.split("/")[-1]
 DEFAULT_CHECKPOINT = CHECKPOINT_DIR / "scorer.pt"
 LITE_CHECKPOINT = CHECKPOINT_DIR / "scorer_lite.pt"      # trained without attention features
+# lite scorers trained on real LongBench documents (train_policy.py --lite --data ...)
+LITE_REAL_CHECKPOINTS = {"longbench": CHECKPOINT_DIR / "scorer_lite_longbench.pt",
+                         "both": CHECKPOINT_DIR / "scorer_lite_both.pt"}
 
 
 @functools.lru_cache(maxsize=4)
@@ -195,6 +198,9 @@ POLICIES = {
     "learned": Learned,
     "learned_lite": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT, slack=32),
     "learned_lite_unbatched": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT),
+    "learned_lite_longbench": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_REAL_CHECKPOINTS["longbench"],
+                                                            slack=32),
+    "learned_lite_both": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_REAL_CHECKPOINTS["both"], slack=32),
 }
 
 
