@@ -7,6 +7,7 @@ average over all examples, with a 95% bootstrap confidence interval.
 Usage:
     .venv/bin/python scripts/eval_longbench.py --policies full learned_lite snapkv --budgets 0.25 0.1
 Saves results/longbench/<model>/<policy>_b<budget>.json
+(results/longbench/<model>/question_first/... with --scenario question_first)
 """
 import argparse
 import json
@@ -37,12 +38,15 @@ def main():
     p.add_argument("--per-task", type=int, default=40, help="examples per task")
     p.add_argument("--max-tokens", type=int, default=8000, help="skip documents longer than this")
     p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--scenario", default="question_after", choices=longbench.SCENARIOS)
     args = p.parse_args()
 
     lm = load_model(args.model)
     examples = [ex for t in args.tasks for ex in longbench.load_examples(lm.tokenizer, t, args.per_task,
                                                                           args.max_tokens)]
     out_dir = ROOT / "results" / "longbench" / args.model.split("/")[-1]
+    if args.scenario != "question_after":
+        out_dir = out_dir / args.scenario
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"{len(examples)} examples: " + ", ".join(f"{t} {sum(e['task'] == t for e in examples)}"
                                                     for t in args.tasks) + "\n")
@@ -51,7 +55,7 @@ def main():
         for budget in [1.0] if name == "full" else args.budgets:
             t = time.time()
             make = None if name == "full" else policy_factory(name, budget)
-            recs = longbench.evaluate(lm, examples, make)
+            recs = longbench.evaluate(lm, examples, make, scenario=args.scenario)
             f1s = np.array([r["f1"] for r in recs]) * 100
             by_task = {task: float(np.mean([100 * r["f1"] for r in recs if r["task"] == task])) for task in args.tasks}
             out = {"policy": name, "budget": budget, "settings": {k: v for k, v in vars(args).items()
