@@ -46,6 +46,21 @@ def fact_survival(d, score, budget):
     return survived / total
 
 
+def attention_recall(d, score, budget, skip=4):
+    """For documents without planted facts (real text): share of the future attention
+    (the label) that lands on the top `budget` of tokens, averaged over documents.
+    The first `skip` tokens (attention sinks, which soak up much of the attention and
+    which every policy keeps) are left out of both sides."""
+    out = []
+    for doc in np.unique(d["doc"]):
+        m = np.where(d["doc"] == doc)[0]
+        s, lab = score[m][skip:], d["label_max"][m][skip:]
+        k = max(1, int(budget * len(m)) - skip)
+        kept = np.argsort(-s, kind="stable")[:k]
+        out.append(lab[kept].sum() / max(lab.sum(), 1e-9))
+    return float(np.mean(out))
+
+
 def pool_by_doc(score, doc, kernel):
     """Max of each token's score and its neighbors' (+-kernel//2), within each document.
 
