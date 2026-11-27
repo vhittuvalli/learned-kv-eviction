@@ -4,6 +4,7 @@ Reads:
     results/facts/<model>/heldout/<policy>_b<budget>.json   (eval_facts.py)
     results/overhead/<model>/overhead.json                  (measure_overhead.py)
     results/learned/<model>/ablation.json                   (ablate_features.py)
+    results/longbench/<model>/<policy>_b<budget>.json       (eval_longbench.py)
 Writes PNGs to figures/ (tracked in git, so the README can show them).
 
 Usage: .venv/bin/python scripts/plot_final.py
@@ -21,6 +22,7 @@ MODEL = "Qwen2.5-0.5B-Instruct"
 FACTS = ROOT / "results" / "facts" / MODEL / "heldout"
 OVERHEAD = ROOT / "results" / "overhead" / MODEL / "overhead.json"
 ABLATION = ROOT / "results" / "learned" / MODEL / "ablation.json"
+LONGBENCH = ROOT / "results" / "longbench" / MODEL
 OUT = ROOT / "figures"
 
 # fixed order: color follows the policy in every chart
@@ -186,6 +188,37 @@ def ablation():
     return fig
 
 
+def longbench():
+    runs = {}
+    for f in LONGBENCH.glob("*_b*.json"):
+        d = json.loads(f.read_text())
+        runs.setdefault(d["policy"], {})[d["budget"]] = d
+    full = runs["full"][1.0]
+    names = [n for n in STYLE if n in runs]
+    budgets = sorted({b for n in names for b in runs[n]}, reverse=True)
+    fig, ax = plt.subplots(figsize=(7.5, 4.5))
+    ax.axhline(full["f1"], color=FULL[1], linestyle="--", linewidth=1.5)
+    ax.text(len(budgets) - 0.5, full["f1"] + 0.8, f"{FULL[0]} ({full['f1']:.1f})", color=MUTED, fontsize=9, ha="right")
+    width = 0.8 / len(names)
+    for i, name in enumerate(names):
+        label, color, _ = STYLE[name]
+        xs = [k + (i - (len(names) - 1) / 2) * width for k in range(len(budgets))]
+        f1 = [runs[name][b]["f1"] for b in budgets]
+        err = [[f - runs[name][b]["ci95"][0] for f, b in zip(f1, budgets)],
+               [runs[name][b]["ci95"][1] - f for f, b in zip(f1, budgets)]]
+        ax.bar(xs, f1, width=width - 0.02, color=color, label=label, yerr=err, capsize=2, ecolor=MUTED,
+               edgecolor="white", linewidth=1)
+    ax.set_xticks(range(len(budgets)), [f"keep {b:.0%}" for b in budgets])
+    ax.set_ylim(0, 40)
+    ax.set_ylabel("LongBench QA F1 (0-100)", color=INK)
+    ax.set_title(f"Real text (LongBench: qasper, multifieldqa_en, 2wikimqa), {full['n']} questions\n"
+                 "cache compressed before the question; scorer NOT trained on this data; bars = 95% CI",
+                 fontsize=11, color=INK, loc="left")
+    style_axes(ax)
+    ax.legend(frameon=False, fontsize=9, ncol=4, loc="upper center", bbox_to_anchor=(0.5, -0.1))
+    return fig
+
+
 def main():
     OUT.mkdir(exist_ok=True)
     figs = {}
@@ -199,6 +232,8 @@ def main():
         figs["overhead"] = overhead()
     if ABLATION.exists():
         figs["ablation"] = ablation()
+    if (LONGBENCH / "full_b1.json").exists():
+        figs["longbench"] = longbench()
     for name, fig in figs.items():
         fig.tight_layout()
         fig.savefig(OUT / f"{name}.png", dpi=150, facecolor="white")
