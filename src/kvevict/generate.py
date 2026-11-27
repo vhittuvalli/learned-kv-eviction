@@ -18,8 +18,15 @@ from kvevict.cache import EvictableCache
 
 
 def tracking_for(policy, cache, force=False):
-    """Turn on attention tracking if the policy needs it (or if forced)."""
-    if force or getattr(policy, "needs_attention", False):
+    """Turn on attention tracking if the policy needs it (or if forced).
+
+    needs_attention = "recent" asks for the cheap mode: only the newest queries' attention."""
+    need = getattr(policy, "needs_attention", False)
+    if force:
+        return attention.track(cache)
+    if need == "recent":
+        return attention.track(cache, recent_only=True)
+    if need:
         return attention.track(cache)
     return nullcontext()
 

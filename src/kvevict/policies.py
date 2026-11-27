@@ -100,14 +100,20 @@ class SnapKV:
     heads); the paper only compresses the prompt, so during generation we
     re-apply the same rule with the newest 32 queries whenever the cache is
     over budget.
+
+    Only the newest queries' attention is computed (needs_attention = "recent"),
+    as in the paper, so reading the prompt is about as fast as without tracking.
+    `slack` batches evictions exactly as for Learned (see there), for a fair
+    speed comparison ("snapkv_batched").
     """
 
-    needs_attention = True
+    needs_attention = "recent"
 
-    def __init__(self, budget_tokens, window=32, kernel=7):
+    def __init__(self, budget_tokens, window=32, kernel=7, slack=0):
         self.budget = budget_tokens
         self.window = min(window, budget_tokens // 2)
         self.kernel = kernel
+        self.slack = min(slack, budget_tokens // 8)
 
     def __call__(self, cache, step):
         n = len(cache)
@@ -117,7 +123,7 @@ class SnapKV:
         votes = cache.recent_attention()[:older]
         votes = torch.nn.functional.max_pool1d(votes[None, None], self.kernel, stride=1,
                                                padding=self.kernel // 2)[0, 0]
-        chosen = torch.topk(votes, self.budget - self.window).indices.cpu()
+        chosen = torch.topk(votes, self.budget - self.slack - self.window).indices.cpu()
         cache.keep(torch.cat([chosen, torch.arange(older, n)]))
 
 
@@ -195,6 +201,7 @@ POLICIES = {
     "streaming_llm": StreamingLLM,
     "h2o": H2O,
     "snapkv": SnapKV,
+    "snapkv_batched": lambda budget_tokens: SnapKV(budget_tokens, slack=32),
     "learned": Learned,
     "learned_lite": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT, slack=32),
     "learned_lite_unbatched": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT),
