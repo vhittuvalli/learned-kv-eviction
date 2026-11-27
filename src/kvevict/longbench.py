@@ -24,6 +24,9 @@ import re
 import string
 import zipfile
 
+import numpy as np
+import torch
+
 from kvevict.fact_eval import free_gpu_memory
 from kvevict.generate import generate
 
@@ -65,17 +68,25 @@ def download():
 
 
 def load_examples(tokenizer, task, n, max_tokens=8000):
-    """The first n examples (in file order) whose document fits in max_tokens."""
+    """The first n examples (in file order) whose document fits in max_tokens. These
+    are the TEST examples (eval_longbench.py)."""
+    return split_examples(tokenizer, task, n, max_tokens)[0]
+
+
+def split_examples(tokenizer, task, n_test, max_tokens=8000):
+    """(test, train): test = the first n_test examples that fit (as load_examples);
+    train = every later example that fits and whose document is not in the test set
+    (qasper asks several questions about the same paper)."""
     download()
-    out = []
+    test, train = [], []
     for line in (DATA / f"{task}.jsonl").open():
         ex = json.loads(line)
-        if len(tokenizer(ex["context"]).input_ids) <= max_tokens:
-            ex["task"] = task
-            out.append(ex)
-            if len(out) == n:
-                break
-    return out
+        if len(tokenizer(ex["context"]).input_ids) > max_tokens:
+            continue
+        ex["task"] = task
+        (test if len(test) < n_test else train).append(ex)
+    test_docs = {ex["context"] for ex in test}
+    return test, [ex for ex in train if ex["context"] not in test_docs]
 
 
 def build_prompt(tokenizer, ex):
@@ -109,6 +120,61 @@ def f1(prediction, reference):
 def score(prediction, answers):
     """LongBench QA F1: best match over the reference answers."""
     return max(f1(prediction, a) for a in answers)
+
+
+def group_by_document(examples):
+    """Lists of examples that share one document (same task and context)."""
+    groups = {}
+    for ex in examples:
+        groups.setdefault((ex["task"], ex["context"]), []).append(ex)
+    return list(groups.values())
+
+
+@torch.no_grad()
+def collect(lm, examples):
+    """Telemetry for one document and all its questions, in the same format as
+    telemetry.collect_document: features at the moment the document has been read,
+    label = MAX over the questions of the attention each document token gets from
+    that question + the model's full-cache answer."""
+    import copy
+
+    from kvevict import attention
+    from kvevict.cache import EvictableCache
+    from kvevict.features import token_features
+    from kvevict.generate import prefill_surprisal, record_tokens
+    from kvevict.telemetry import _answer_from
+
+    prompts = [build_prompt(lm.tokenizer, ex) for ex in examples]
+    ids0, split = lm.tokenizer(prompts[0][0]).input_ids, prompts[0][1]
+    cache = EvictableCache()
+    prefix = torch.tensor([ids0[:split]], device=lm.device)
+    with attention.track(cache):
+        out = lm.model(prefix, cache=cache, use_cache=True)
+    record_tokens(cache, prefix, prefill_surprisal(out.logits, prefix))
+    X = token_features(cache, lm.tokenizer).numpy()
+
+    labels, f1s, outputs = [], [], []
+    for ex, (prompt, split_j) in zip(examples, prompts):
+        ids = lm.tokenizer(prompt).input_ids
+        assert split_j == split and ids[:split] == ids0[:split], "document tokens must match across questions"
+        c = copy.deepcopy(cache)
+        before = c.attention_totals()[:split].clone()
+        with attention.track(c):
+            output = _answer_from(lm, c, ids[split:], MAX_NEW_TOKENS[ex["task"]])
+        labels.append((c.attention_totals()[:split] - before).float().cpu().numpy())
+        f1s.append(score(output, ex["answers"]))
+        outputs.append(output)
+        del c
+    token_id = cache.token_data["token_id"].numpy()
+    del cache
+    free_gpu_memory()
+    return {
+        "X": X.astype(np.float32), "label_max": np.max(labels, axis=0),
+        "answer_of": np.full(split, -1, dtype=np.int8), "statement_of": np.full(split, -1, dtype=np.int8),
+        "token_id": token_id, "correct": np.array([f > 0 for f in f1s]),
+        "meta": {"split": "longbench_train", "task": examples[0]["task"], "ids": [ex["_id"] for ex in examples],
+                 "n_doc_tokens": split, "f1": f1s, "outputs": outputs},
+    }
 
 
 def evaluate(lm, examples, make_policy=None, progress=None):
