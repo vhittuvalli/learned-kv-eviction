@@ -131,6 +131,9 @@ CHECKPOINT_DIR = pathlib.Path(__file__).resolve().parents[2] / "checkpoints" / D
 DEFAULT_CHECKPOINT = CHECKPOINT_DIR / "scorer.pt"
 LITE_CHECKPOINT = CHECKPOINT_DIR / "scorer_lite.pt"      # trained without attention features
 # lite scorers trained on real LongBench documents (train_policy.py --lite --data ...)
+# lite + SnapKV-style question votes, trained on question_first telemetry
+# (train_policy.py --lite --votes --data qfirst)
+QUESTION_CHECKPOINT = CHECKPOINT_DIR / "scorer_lite_votes_qfirst.pt"
 LITE_REAL_CHECKPOINTS = {"longbench": CHECKPOINT_DIR / "scorer_lite_longbench.pt",
                          "both": CHECKPOINT_DIR / "scorer_lite_both.pt"}
 
@@ -166,7 +169,7 @@ class Learned:
     """
 
     def __init__(self, budget_tokens, checkpoint=DEFAULT_CHECKPOINT, window=32, slack=0):
-        from kvevict.features import ATTENTION_FEATURES, FEATURE_NAMES
+        from kvevict.features import ATTENTION_FEATURES, FEATURE_NAMES, VOTE_FEATURES
         self.budget = budget_tokens
         self.window = min(window, budget_tokens // 4)
         self.slack = min(slack, budget_tokens // 8)
@@ -174,7 +177,10 @@ class Learned:
         self.model, ckpt, self.tokenizer = _load_scorer(str(checkpoint))
         self.pool = ckpt.get("pool", 1)
         used = {FEATURE_NAMES[i] for i in self.model.config["columns"]}
-        self.needs_attention = bool(used & set(ATTENTION_FEATURES))
+        used_attention = used & set(ATTENTION_FEATURES)
+        # votes only -> the cheap recent-only tracking; any other attention feature -> full tracking
+        self.needs_attention = ("recent" if used_attention and used_attention <= set(VOTE_FEATURES)
+                                else bool(used_attention))
 
     def scores(self, cache):
         from kvevict.features import token_features
@@ -207,6 +213,7 @@ POLICIES = {
     "learned_lite_unbatched": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT),
     "learned_lite_longbench": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_REAL_CHECKPOINTS["longbench"],
                                                             slack=32),
+    "learned_q": lambda budget_tokens: Learned(budget_tokens, checkpoint=QUESTION_CHECKPOINT, slack=32),
     "learned_lite_both": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_REAL_CHECKPOINTS["both"], slack=32),
 }
 

@@ -44,6 +44,8 @@ FEATURE_NAMES = [
 N_FEATURES = len(FEATURE_NAMES)
 ATTENTION_FEATURES = ["log_attn_total", "attn_per_query", "attn_early", "attn_middle", "attn_late",
                       "log_recent_votes", "recent_votes_pooled"]
+# the SnapKV-style votes need only the newest queries' attention (cheap "recent-only" tracking)
+VOTE_FEATURES = ["log_recent_votes", "recent_votes_pooled"]
 POOL = 7
 
 
