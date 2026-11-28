@@ -12,8 +12,10 @@ before the question (budget 10% of the document by default):
 Each measurement is repeated (default 3x, after one warm-up) and the median kept.
 The GPU must not be busy with anything else while this runs.
 
+With --scenario question_first the question is read before compressing.
+
 Usage: .venv/bin/python scripts/measure_overhead.py
-Saves results/overhead/<model>/overhead.json
+Saves results/overhead/<model>/overhead.json (overhead_question_first.json)
 """
 import argparse
 import json
@@ -24,7 +26,7 @@ import time
 import torch
 
 from kvevict.cache_utils import cache_bytes
-from kvevict.fact_eval import SEED_OFFSET, free_gpu_memory
+from kvevict.fact_eval import SCENARIOS, SEED_OFFSET, free_gpu_memory
 from kvevict.generate import generate
 from kvevict.model import DEFAULT_MODEL, load_model
 from kvevict.needle import load_haystack
@@ -58,7 +60,7 @@ class Timed:
         self.seconds += time.perf_counter() - t
 
 
-def measure(lm, prompt, split, make, new_tokens):
+def measure(lm, prompt, split, make, new_tokens, scenario="question_after"):
     policy = Timed(make(split), lm) if make else None
     stamps = []
 
@@ -68,7 +70,8 @@ def measure(lm, prompt, split, make, new_tokens):
 
     sync(lm)
     t0 = time.perf_counter()
-    _, cache = generate(lm, prompt, new_tokens, policy=policy, on_step=on_step, compress_before=split)
+    _, cache = generate(lm, prompt, new_tokens, policy=policy, on_step=on_step,
+                         compress_before=split if scenario == "question_after" else None)
     gaps = [b - a for a, b in zip(stamps, stamps[1:])]
     size_mb, n_cached = cache_bytes(cache) / 2**20, len(cache)
     del cache
@@ -92,6 +95,7 @@ def main():
     p.add_argument("--new-tokens", type=int, default=64)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--scenario", default="question_after", choices=SCENARIOS)
     args = p.parse_args()
 
     lm = load_model(args.model)
@@ -106,8 +110,8 @@ def main():
         _, split, _ = _split_index(lm.tokenizer, prompt, QUESTION)
         for name in args.policies:
             make = None if name == "full" else policy_factory(name, args.budget)
-            measure(lm, prompt, split, make, 4)                                   # warm-up
-            runs = [measure(lm, prompt, split, make, args.new_tokens) for _ in range(args.repeats)]
+            measure(lm, prompt, split, make, 4, args.scenario)                                   # warm-up
+            runs = [measure(lm, prompt, split, make, args.new_tokens, args.scenario) for _ in range(args.repeats)]
             row = {"policy": name, "context_tokens": n, "doc_tokens": split, "budget": args.budget}
             for k in runs[0]:
                 row[k] = statistics.median(r[k] for r in runs)
@@ -117,8 +121,9 @@ def main():
 
     out = ROOT / "results" / "overhead" / args.model.split("/")[-1]
     out.mkdir(parents=True, exist_ok=True)
-    (out / "overhead.json").write_text(json.dumps({"settings": vars(args), "results": results}, indent=1))
-    print(f"\nsaved {(out / 'overhead.json').relative_to(ROOT)}")
+    name = "overhead.json" if args.scenario == "question_after" else f"overhead_{args.scenario}.json"
+    (out / name).write_text(json.dumps({"settings": vars(args), "results": results}, indent=1))
+    print(f"\nsaved {(out / name).relative_to(ROOT)}")
 
 
 if __name__ == "__main__":
