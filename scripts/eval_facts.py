@@ -6,6 +6,7 @@ hidden fact's question, and count correct answers.
 Usage:
     .venv/bin/python scripts/eval_facts.py --policies full snapkv learned --budgets 0.25 0.1
 Saves results/facts/<model>/<split>/<policy>_b<budget>.json
+(results/facts/<model>/<split>/question_first/... with --scenario question_first)
 """
 import argparse
 import json
@@ -13,7 +14,7 @@ import pathlib
 import time
 from collections import defaultdict
 
-from kvevict.fact_eval import SEED_OFFSET, evaluate, wilson
+from kvevict.fact_eval import SCENARIOS, SEED_OFFSET, evaluate, wilson
 from kvevict.model import DEFAULT_MODEL, load_model
 from kvevict.needle import load_haystack
 from kvevict.policies import POLICIES, policy_factory
@@ -29,6 +30,7 @@ p.add_argument("--split", default="heldout", choices=["train", "heldout"])
 p.add_argument("--docs", type=int, default=10, help="documents per length")
 p.add_argument("--lengths", type=int, nargs="+", default=[1000, 2000, 4000])
 p.add_argument("--model", default=DEFAULT_MODEL)
+p.add_argument("--scenario", default="question_after", choices=SCENARIOS)
 p.add_argument("--resume", action="store_true", help="reuse saved results made with the same documents")
 args = p.parse_args()
 
@@ -38,10 +40,13 @@ docs = [make_document(lm.tokenizer, args.split, n, SEED_OFFSET + s, haystack)
         for n in args.lengths for s in range(args.docs)]
 n_facts = sum(len(d.facts) for d in docs)
 out_dir = ROOT / "results" / "facts" / args.model.split("/")[-1] / args.split
+if args.scenario != "question_after":
+    out_dir = out_dir / args.scenario
 out_dir.mkdir(parents=True, exist_ok=True)
 print(f"{len(docs)} {args.split} documents, {n_facts} facts\n")
 
-setup = {"split": args.split, "docs_per_length": args.docs, "lengths": args.lengths, "seed_offset": SEED_OFFSET}
+setup = {"split": args.split, "docs_per_length": args.docs, "lengths": args.lengths, "seed_offset": SEED_OFFSET,
+         "scenario": args.scenario}
 
 
 def report(name, budget, recs, seconds):
@@ -70,7 +75,7 @@ for name in args.policies:
                 continue
         t = time.time()
         make = None if name == "full" else policy_factory(name, budget)
-        recs = evaluate(lm, docs, make)
+        recs = evaluate(lm, docs, make, scenario=args.scenario)
         summary[f"{name}@{budget:g}"] = out = report(name, budget, recs, time.time() - t)
         path.write_text(json.dumps({**out, "records": recs}, indent=1))
 
