@@ -134,6 +134,7 @@ LITE_CHECKPOINT = CHECKPOINT_DIR / "scorer_lite.pt"      # trained without atten
 # lite + SnapKV-style question votes, trained on question_first telemetry
 # (train_policy.py --lite --votes --data qfirst)
 QUESTION_CHECKPOINT = CHECKPOINT_DIR / "scorer_lite_votes_qfirst.pt"
+QUESTION_MORE_CHECKPOINT = CHECKPOINT_DIR / "scorer_lite_votes_qfirst_more.pt"   # + QMSum, NarrativeQA (Stage 14)
 LITE_REAL_CHECKPOINTS = {"longbench": CHECKPOINT_DIR / "scorer_lite_longbench.pt",
                          "both": CHECKPOINT_DIR / "scorer_lite_both.pt"}
 
@@ -145,6 +146,12 @@ def _load_scorer(path):
     from kvevict import learned
     model, ckpt = learned.load(path)
     return model, ckpt, AutoTokenizer.from_pretrained(ckpt["model_name"])
+
+
+@functools.lru_cache(maxsize=4)
+def sentence_end_table(tokenizer):
+    """(vocab_size,) bool: does this token end a sentence (., ?, ! or a line break)?"""
+    return torch.tensor([any(c in tokenizer.decode([i]) for c in ".?!\n") for i in range(len(tokenizer))])
 
 
 class Learned:
@@ -166,13 +173,22 @@ class Learned:
     `slack` tokens fit without calling the scorer again. The budget stays a
     hard cap: the cache never holds more than `budget` tokens. The slack is at
     most 1/8 of the budget, so small budgets keep most of their room.
+
+    Options (Stage 14):
+      recent_share  keep this share of the budget for the newest tokens (like
+                    StreamingLLM's window); the scorer chooses the rest
+      sentences     keep whole sentences: rank sentences by their best token
+                    (see sentence_scores)
     """
 
-    def __init__(self, budget_tokens, checkpoint=DEFAULT_CHECKPOINT, window=32, slack=0):
+    def __init__(self, budget_tokens, checkpoint=DEFAULT_CHECKPOINT, window=32, slack=0, recent_share=0.0,
+                 sentences=False):
         from kvevict.features import ATTENTION_FEATURES, FEATURE_NAMES, VOTE_FEATURES
         self.budget = budget_tokens
-        self.window = min(window, budget_tokens // 4)
         self.slack = min(slack, budget_tokens // 8)
+        self.window = max(min(window, budget_tokens // 4), int(recent_share * budget_tokens))
+        self.window = min(self.window, max(0, budget_tokens - self.slack - 1))
+        self.sentences = sentences
         self.n_evictions = 0
         self.model, ckpt, self.tokenizer = _load_scorer(str(checkpoint))
         self.pool = ckpt.get("pool", 1)
@@ -188,6 +204,9 @@ class Learned:
             s = self.model(token_features(cache, self.tokenizer))
         if self.pool > 1:
             s = torch.nn.functional.max_pool1d(s[None, None], self.pool, stride=1, padding=self.pool // 2)[0, 0]
+        if self.sentences:
+            ends = sentence_end_table(self.tokenizer)[cache.token_data["token_id"].long()]
+            s = sentence_scores(s, sentence_ids(ends))
         return s
 
     def __call__(self, cache, step):
@@ -201,16 +220,46 @@ class Learned:
         self.n_evictions += 1
 
 
+def pool_last(x, kernel):
+    """Max-pool along the last dimension (any leading shape), keeping the length."""
+    shape = x.shape
+    y = torch.nn.functional.max_pool1d(x.reshape(-1, 1, shape[-1]).float(), kernel, stride=1, padding=kernel // 2)
+    return y.reshape(shape)
+
+
 def hybrid_pick(votes, scores, k, k_snap, kernel=7):
-    """Indices of k tokens: the k_snap with the highest SnapKV votes (max-pooled
-    over `kernel` neighbors, as in SnapKV), then the k - k_snap best of the rest
-    by the learned score."""
-    votes = torch.nn.functional.max_pool1d(votes[None, None].float(), kernel, stride=1,
-                                           padding=kernel // 2)[0, 0]
-    snap = torch.topk(votes, k_snap).indices
-    rest = scores.clone().float()
-    rest[snap] = float("-inf")
-    return torch.cat([snap, torch.topk(rest, k - k_snap).indices])
+    """Indices of k tokens along the last dimension: the k_snap with the highest
+    SnapKV votes (max-pooled over `kernel` neighbors, as in SnapKV), then the
+    k - k_snap best of the rest by the learned score. Leading dimensions (e.g.
+    layers x heads) are independent choices."""
+    snap = torch.topk(pool_last(votes, kernel), k_snap, dim=-1).indices
+    rest = scores.float().expand_as(votes).clone()
+    rest.scatter_(-1, snap, float("-inf"))
+    return torch.cat([snap, torch.topk(rest, k - k_snap, dim=-1).indices], dim=-1)
+
+
+def sentence_ids(ends, max_len=64):
+    """Id of the sentence each token belongs to. A sentence ends at a token for
+    which `ends` is true (., ?, ! or a line break); sentences longer than
+    max_len tokens are cut into pieces, so one long block can't take the budget."""
+    ends = ends.long()
+    sid = torch.cumsum(ends, 0) - ends                     # the ending token belongs to its sentence
+    starts = torch.full((int(sid.max()) + 1,), len(sid), dtype=torch.long).scatter_reduce(
+        0, sid, torch.arange(len(sid)), reduce="amin")
+    within = torch.arange(len(sid)) - starts[sid]
+    return torch.cumsum((within % max_len == 0).long(), 0) - 1
+
+
+def sentence_scores(scores, sid):
+    """Re-score tokens so top-k keeps WHOLE sentences: sentences are ranked by
+    their best token; inside the sentence that is cut off, tokens keep their order."""
+    scores = scores.float()
+    n_s = int(sid.max()) + 1
+    best = torch.full((n_s,), float("-inf")).scatter_reduce(0, sid, scores, reduce="amax")
+    rank = torch.empty(n_s)
+    rank[torch.argsort(best)] = torch.arange(n_s, dtype=torch.float)
+    span = (scores.max() - scores.min()).clamp_min(1e-9)
+    return rank[sid] + 0.999 * (scores - scores.min()) / span
 
 
 class Hybrid(Learned):
@@ -237,6 +286,66 @@ class Hybrid(Learned):
         self.n_evictions += 1
 
 
+class SnapKVHeads(SnapKV):
+    """SnapKV as in the paper: every layer and key/value head keeps its OWN
+    tokens, chosen by that head's votes (summed over its query heads)."""
+
+    def __call__(self, cache, step):
+        n = len(cache)
+        if n <= self.budget:
+            return
+        older = n - self.window
+        votes = torch.stack([cache.recent_heads[l].sum(0)[:, :older] for l in sorted(cache.recent_heads)]).cpu()
+        chosen = torch.topk(pool_last(votes, self.kernel), self.budget - self.slack - self.window, dim=-1).indices
+        window = torch.arange(older, n).expand(*chosen.shape[:2], -1)
+        cache.keep_per_head(torch.cat([chosen, window], dim=-1))
+
+
+class H2OHeads(H2O):
+    """H2O as in the paper: every layer and key/value head keeps its own heavy hitters."""
+
+    def __call__(self, cache, step):
+        n = len(cache)
+        if n <= self.budget:
+            return
+        older = n - self.n_recent
+        scores = torch.stack([cache.attn_heads[l][:, :older] for l in sorted(cache.attn_heads)]).cpu()
+        n_heavy = self.budget - self.n_recent
+        recent = torch.arange(older, n).expand(*scores.shape[:2], -1)
+        if n_heavy <= 0:
+            cache.keep_per_head(recent)
+            return
+        cache.keep_per_head(torch.cat([torch.topk(scores, n_heavy, dim=-1).indices, recent], dim=-1))
+
+
+class HybridHeads(Hybrid):
+    """Hybrid with SnapKV's share chosen per layer and head (as SnapKVHeads); the
+    learned share uses learned_q's per-token scores, computed when the cache is
+    first compressed (all heads still hold the same tokens) and looked up by
+    original position afterwards. Tokens added after that (question, answer)
+    have no score and are kept by the learned share."""
+
+    def __call__(self, cache, step):
+        n = len(cache)
+        if n <= self.budget:
+            return
+        if cache.head_positions is None:
+            self.by_pos = torch.full((cache.next_position,), float("inf"))
+            self.by_pos[cache.positions] = self.scores(cache).cpu().float()
+            head_pos = cache.positions.expand(len(cache.layers), cache.layers[0].keys.shape[1], -1)
+        else:
+            new = cache.next_position - len(self.by_pos)
+            self.by_pos = torch.cat([self.by_pos, torch.full((new,), float("inf"))])
+            head_pos = cache.head_positions
+        older = n - self.window
+        k = self.budget - self.slack - self.window
+        votes = torch.stack([cache.recent_heads[l].sum(0)[:, :older] for l in sorted(cache.recent_heads)]).cpu()
+        chosen = hybrid_pick(votes, self.by_pos[head_pos[..., :older]], k, round(self.snap_share * k), self.kernel)
+        window = torch.arange(older, n).expand(*chosen.shape[:2], -1)
+        cache.keep_per_head(torch.cat([chosen, window], dim=-1))
+        self.n_evictions += 1
+
+
 POLICIES = {
     "full": full_cache,
     "sliding_window": SlidingWindow,
@@ -254,6 +363,20 @@ POLICIES = {
     # learned_q + SnapKV, with this share of the budget for SnapKV's picks (Stage 14)
     **{f"hybrid_r{int(100 * r)}": (lambda r: lambda budget_tokens: Hybrid(budget_tokens, snap_share=r))(r)
        for r in (0.25, 0.5, 0.75)},
+    # Stage 14: per-layer, per-head baselines (as in the papers) and options for the learned policies
+    "snapkv_heads": SnapKVHeads,
+    "h2o_heads": H2OHeads,
+    **{f"hybrid_heads_r{int(100 * r)}": (lambda r: lambda budget_tokens: HybridHeads(budget_tokens, snap_share=r))(r)
+       for r in (0.25, 0.5, 0.75)},
+    "learned_q_more": lambda budget_tokens: Learned(budget_tokens, checkpoint=QUESTION_MORE_CHECKPOINT, slack=32),
+    "learned_q_sent": lambda budget_tokens: Learned(budget_tokens, checkpoint=QUESTION_CHECKPOINT, slack=32,
+                                                    sentences=True),
+    "learned_lite_sent": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT, slack=32,
+                                                       sentences=True),
+    "learned_lite_recent25": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT, slack=32,
+                                                           recent_share=0.25),
+    "learned_lite_recent50": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT, slack=32,
+                                                           recent_share=0.5),
 }
 
 

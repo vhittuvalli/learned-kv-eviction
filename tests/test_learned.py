@@ -157,3 +157,18 @@ def test_scorer_with_only_vote_features_uses_cheap_tracking(lm, tmp_path):
     assert policy.needs_attention == "recent"
     _, cache = generate(lm, prompt, max_new_tokens=3, policy=policy)          # question_first: compress after prompt
     assert cache.recent_attn and len(cache) <= policy.budget
+
+
+@pytest.mark.parametrize("name", ["snapkv_heads", "h2o_heads", "hybrid_heads_r50", "hybrid_r50",
+                                  "learned_q_sent", "learned_lite_sent", "learned_lite_recent50"])
+def test_stage14_policies_run_and_respect_the_budget(lm, name):
+    from kvevict.policies import policy_factory
+    prompt = chat_prompt(lm, "Here is a long story. The key is in the red box. " * 30 + "Where is the key?")
+    n = len(lm.tokenizer(prompt).input_ids)
+    make = policy_factory(name, 0.25)
+    policy = make(n)
+    sizes = []
+    _, cache = generate(lm, prompt, max_new_tokens=8, policy=policy, on_step=lambda s, t, c: sizes.append(len(c)))
+    assert max(sizes) <= policy.budget
+    if "heads" in name:
+        assert cache.head_positions is not None and cache.head_positions.shape[-1] == len(cache)
