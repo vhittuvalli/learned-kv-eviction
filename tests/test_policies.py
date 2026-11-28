@@ -55,3 +55,23 @@ def test_snapkv_keeps_what_the_window_looks_at_plus_neighbors():
     kept = cache.positions.tolist()
     assert kept[-8:] == list(range(32, 40))            # observation window
     assert {7, 8, 9, 10, 11, 12, 13} <= set(kept[:8])  # token 10 and its neighbors (pool width 7)
+
+
+def test_hybrid_pick_splits_the_budget_between_votes_and_scores():
+    from kvevict.policies import hybrid_pick
+    votes = torch.zeros(30)
+    votes[5] = 10.0                                  # SnapKV wants token 5 and its neighbors
+    scores = torch.zeros(30)
+    scores[[20, 22, 24, 26]] = torch.tensor([4.0, 3.0, 2.0, 1.0])
+    picked = hybrid_pick(votes, scores, k=6, k_snap=3, kernel=3).tolist()
+    assert len(picked) == len(set(picked)) == 6
+    assert set(picked[:3]) == {4, 5, 6}              # pooled votes: 5 and its 1-neighbors
+    assert set(picked[3:]) == {20, 22, 24}           # best learned scores among the rest
+
+
+def test_hybrid_pick_extremes_are_pure_snapkv_or_pure_learned():
+    from kvevict.policies import hybrid_pick
+    votes, scores = torch.rand(50), torch.rand(50)
+    pooled = torch.nn.functional.max_pool1d(votes[None, None], 7, stride=1, padding=3)[0, 0]
+    assert set(hybrid_pick(votes, scores, 10, 10).tolist()) == set(torch.topk(pooled, 10).indices.tolist())
+    assert set(hybrid_pick(votes, scores, 10, 0).tolist()) == set(torch.topk(scores, 10).indices.tolist())

@@ -201,6 +201,42 @@ class Learned:
         self.n_evictions += 1
 
 
+def hybrid_pick(votes, scores, k, k_snap, kernel=7):
+    """Indices of k tokens: the k_snap with the highest SnapKV votes (max-pooled
+    over `kernel` neighbors, as in SnapKV), then the k - k_snap best of the rest
+    by the learned score."""
+    votes = torch.nn.functional.max_pool1d(votes[None, None].float(), kernel, stride=1,
+                                           padding=kernel // 2)[0, 0]
+    snap = torch.topk(votes, k_snap).indices
+    rest = scores.clone().float()
+    rest[snap] = float("-inf")
+    return torch.cat([snap, torch.topk(rest, k - k_snap).indices])
+
+
+class Hybrid(Learned):
+    """learned_q + SnapKV: a share `snap_share` of the evictable budget goes to
+    SnapKV's top picks, the rest to the learned scorer's. snap_share = 0 is
+    learned_q, 1 is SnapKV (with learned_q's window and slack).
+
+    Both read the same recent-only attention, so this costs the same as learned_q."""
+
+    def __init__(self, budget_tokens, snap_share, checkpoint=None, window=32, slack=32, kernel=7):
+        super().__init__(budget_tokens, checkpoint=checkpoint or QUESTION_CHECKPOINT, window=window, slack=slack)
+        assert self.needs_attention == "recent", "the hybrid needs a scorer that reads the SnapKV votes"
+        self.snap_share, self.kernel = snap_share, kernel
+
+    def __call__(self, cache, step):
+        n = len(cache)
+        if n <= self.budget:
+            return
+        older = n - self.window
+        k = self.budget - self.slack - self.window
+        votes = cache.recent_attention()[:older].cpu()
+        chosen = hybrid_pick(votes, self.scores(cache)[:older].cpu(), k, round(self.snap_share * k), self.kernel)
+        cache.keep(torch.cat([chosen, torch.arange(older, n)]))
+        self.n_evictions += 1
+
+
 POLICIES = {
     "full": full_cache,
     "sliding_window": SlidingWindow,
@@ -215,6 +251,9 @@ POLICIES = {
                                                             slack=32),
     "learned_q": lambda budget_tokens: Learned(budget_tokens, checkpoint=QUESTION_CHECKPOINT, slack=32),
     "learned_lite_both": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_REAL_CHECKPOINTS["both"], slack=32),
+    # learned_q + SnapKV, with this share of the budget for SnapKV's picks (Stage 14)
+    **{f"hybrid_r{int(100 * r)}": (lambda r: lambda budget_tokens: Hybrid(budget_tokens, snap_share=r))(r)
+       for r in (0.25, 0.5, 0.75)},
 }
 
 
