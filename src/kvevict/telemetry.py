@@ -108,3 +108,43 @@ def collect_document(lm, doc):
         "meta": {"split": doc.split, "context_tokens": doc.context_tokens, "seed": doc.seed,
                  "n_doc_tokens": n_doc, "facts": [vars(f) for f in doc.facts]},
     }
+
+
+@torch.no_grad()
+def collect_question_first(lm, prompt, answer, answer_chars=None):
+    """Telemetry for the question_first scenario: the policy compresses after reading
+    the document AND the question.
+
+    Features: every prompt token, computed after the whole prompt was read, with the
+    cheap SnapKV-style tracking (only the newest queries' attention: the question's).
+    Label: attention each prompt token gets while the model is fed the REFERENCE
+    answer (teacher forcing). The oracle experiment showed the reference answer
+    is a better guide than the model's own, often wrong, answer.
+    answer_chars: (start, end) character span of the answer inside the prompt, if
+    it appears there (fact documents); those tokens are marked in answer_of.
+    """
+    enc = lm.tokenizer(prompt, return_offsets_mapping=True)
+    ids = enc["input_ids"]
+    n = len(ids)
+    cache = EvictableCache()
+    prompt_ids = torch.tensor([ids], device=lm.device)
+    with attention.track(cache, recent_only=True):
+        out = lm.model(prompt_ids, cache=cache, use_cache=True)
+    record_tokens(cache, prompt_ids, prefill_surprisal(out.logits, prompt_ids))
+    X = token_features(cache, lm.tokenizer).numpy()
+
+    answer_ids = lm.tokenizer(answer, add_special_tokens=False).input_ids
+    cache.attn = {}                                          # count only the answer's attention below
+    with attention.track(cache):
+        rest = torch.tensor([answer_ids], device=lm.device)
+        pos = torch.arange(n, n + len(answer_ids), device=lm.device)
+        lm.model(rest, cache=cache, position_ids=pos[None], use_cache=True)
+    label = cache.attention_totals()[:n].float().cpu().numpy()
+
+    answer_of = np.full(n, -1, dtype=np.int8)
+    if answer_chars is not None:
+        answer_of[_token_spans(enc, *answer_chars)] = 0
+    token_id = cache.token_data["token_id"].numpy()
+    del cache
+    return {"X": X.astype(np.float32), "label_max": label, "answer_of": answer_of,
+            "statement_of": np.full(n, -1, dtype=np.int8), "token_id": token_id}

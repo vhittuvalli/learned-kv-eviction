@@ -177,13 +177,23 @@ def collect(lm, examples):
     }
 
 
-def evaluate(lm, examples, make_policy=None, progress=None):
-    """One record per example."""
+SCENARIOS = ("question_after", "question_first")
+
+
+def evaluate(lm, examples, make_policy=None, progress=None, scenario="question_after"):
+    """One record per example.
+
+    question_after: compress after the document, before the question is read.
+    question_first: read document AND question, then compress (as in the SnapKV and
+                    H2O papers), so the policy can use the question.
+    Either way the budget is a fraction of the document tokens, so the cache sizes match."""
+    assert scenario in SCENARIOS
     records = []
     for i, ex in enumerate(examples):
         prompt, split = build_prompt(lm.tokenizer, ex)
         policy = make_policy(split) if make_policy else None
-        out, cache = generate(lm, prompt, MAX_NEW_TOKENS[ex["task"]], policy=policy, compress_before=split)
+        out, cache = generate(lm, prompt, MAX_NEW_TOKENS[ex["task"]], policy=policy,
+                              compress_before=split if scenario == "question_after" else None)
         records.append({"task": ex["task"], "id": ex["_id"], "doc_tokens": split, "cache_tokens": len(cache),
                         "answers": ex["answers"], "output": out.strip(), "f1": score(out, ex["answers"])})
         del cache

@@ -57,3 +57,21 @@ def test_unseen_needle_is_in_no_fact_template(lm):
     assert sentence.format(value=case.answer) in case.prompt
     q = needle.question_start(lm, case)
     assert lm.tokenizer.decode(lm.tokenizer(case.prompt).input_ids[q:]).lstrip().startswith("What is the combination")
+
+
+def test_collect_question_first(lm):
+    from kvevict.features import FEATURE_NAMES
+    from kvevict.telemetry import collect_question_first
+    doc = make_document(lm.tokenizer, "train", 600, seed=5)
+    fact = doc.facts[0]
+    prompt = doc.prompt(lm.tokenizer, fact)
+    s = prompt.index(fact.statement) + fact.statement.index(fact.answer)
+    r = collect_question_first(lm, prompt, fact.answer, (s, s + len(fact.answer)))
+    n = len(lm.tokenizer(prompt).input_ids)
+    assert r["X"].shape == (n, N_FEATURES) and np.isfinite(r["X"]).all()
+    assert r["label_max"].shape == (n,) and (r["label_max"] >= 0).all() and r["label_max"].sum() > 0
+    assert (r["answer_of"] == 0).any()
+    votes = r["X"][:, FEATURE_NAMES.index("log_recent_votes")]
+    assert votes.max() > 0, "the question's attention votes are recorded"
+    # the answer's tokens get far more of the answer's attention than an average token
+    assert r["label_max"][r["answer_of"] == 0].mean() > 3 * r["label_max"][4:].mean()

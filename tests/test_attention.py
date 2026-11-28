@@ -77,3 +77,20 @@ def test_recent_rows_keep_only_newest_queries():
     assert rows.shape == (32, 4)          # oldest 3 rows dropped
     assert rows[:27, 3].sum() == 0        # older queries never saw the new token
     assert (rows[27:] == 2).all()
+
+
+def test_recent_only_tracking_gives_the_same_snapkv_votes(lm, prompt):
+    """SnapKV only needs the newest queries' attention; the cheap mode must give the same votes."""
+    from kvevict import attention
+    ids = lm.tokenizer(prompt, return_tensors="pt").input_ids.to(lm.device)
+    votes = []
+    for recent_only in (False, True):
+        cache = EvictableCache()
+        with attention.track(cache, recent_only=recent_only):
+            out = lm.model(ids, cache=cache, use_cache=True)
+            for _ in range(3):                                    # a few decode steps too
+                nxt = out.logits[0, -1].argmax().view(1, 1)
+                pos = torch.tensor([[cache.next_position]], device=lm.device)
+                out = lm.model(nxt, cache=cache, position_ids=pos, use_cache=True)
+        votes.append(cache.recent_attention())
+    assert torch.allclose(votes[0], votes[1], atol=1e-5)

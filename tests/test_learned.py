@@ -143,3 +143,17 @@ def test_attention_recall_ignores_sinks_and_measures_kept_label_mass():
     perfect = np.array([0] * 4 + [9, 8] + [0] * 14, np.float32)
     assert attention_recall(d, perfect, 0.3) == 1.0          # keep 6: 4 sinks' slots + the 2 labeled tokens
     assert attention_recall(d, perfect, 0.25) == 0.75        # room for 1 after sinks: keeps the 3 of 4
+
+
+def test_scorer_with_only_vote_features_uses_cheap_tracking(lm, tmp_path):
+    from kvevict.features import ATTENTION_FEATURES, FEATURE_NAMES, VOTE_FEATURES
+    X, label, doc = synthetic(n_docs=3)
+    cols = [i for i, n in enumerate(FEATURE_NAMES) if n not in ATTENTION_FEATURES or n in VOTE_FEATURES]
+    path = tmp_path / "votes.pt"
+    learned.save(learned.train(X, label, doc, epochs=1, columns=cols), path, pool=7, model_name=lm.name)
+    prompt = chat_prompt(lm, "Here is a long story. " * 40 + "Summarize it.")
+    n = len(lm.tokenizer(prompt).input_ids)
+    policy = Learned(int(n * 0.25), checkpoint=path)
+    assert policy.needs_attention == "recent"
+    _, cache = generate(lm, prompt, max_new_tokens=3, policy=policy)          # question_first: compress after prompt
+    assert cache.recent_attn and len(cache) <= policy.budget

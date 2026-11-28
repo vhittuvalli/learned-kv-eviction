@@ -13,6 +13,12 @@ So we register our own attention function with Hugging Face. It:
 
 Those totals are stored on the cache (cache.add_attention), per layer, so they
 stay aligned with the tokens when the cache evicts.
+
+RECENT-ONLY mode (track(cache, recent_only=True)): only the newest
+RECENT_QUERIES queries' attention is computed. That is all SnapKV needs, and it
+is how SnapKV is meant to run: 32 rows instead of all 8,000, so reading an 8k
+prompt costs about the same as with no tracking. Totals are then NOT
+meaningful (they only count those queries), so H2O must not use this mode.
 """
 from contextlib import contextmanager
 
@@ -23,18 +29,20 @@ from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
 
 IMPLEMENTATION = "kvevict_tracked"
 _active_cache = None
+_recent_only = False
 CHUNK = 512
 
 
 @contextmanager
-def track(cache):
+def track(cache, recent_only=False):
     """Inside this block, attention received by each token is added to `cache`."""
-    global _active_cache
-    previous, _active_cache = _active_cache, cache
+    global _active_cache, _recent_only
+    previous = _active_cache, _recent_only
+    _active_cache, _recent_only = cache, recent_only
     try:
         yield
     finally:
-        _active_cache = previous
+        _active_cache, _recent_only = previous
 
 
 RECENT_QUERIES = 32  # how many of the newest queries' attention rows to keep (used by SnapKV)
@@ -76,6 +84,8 @@ def tracked_attention_forward(module, query, key, value, attention_mask, scaling
     out = sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
     if _active_cache is not None:
         scale = scaling if scaling is not None else query.shape[-1] ** -0.5
+        if _recent_only:
+            query = query[:, :, -RECENT_QUERIES:]       # causal offsets still line up: they count from the end
         total, recent = column_attention(query, key, scale)
         _active_cache.add_attention(module.layer_idx, total, recent)
     return out

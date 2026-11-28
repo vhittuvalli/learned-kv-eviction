@@ -100,14 +100,20 @@ class SnapKV:
     heads); the paper only compresses the prompt, so during generation we
     re-apply the same rule with the newest 32 queries whenever the cache is
     over budget.
+
+    Only the newest queries' attention is computed (needs_attention = "recent"),
+    as in the paper, so reading the prompt is about as fast as without tracking.
+    `slack` batches evictions exactly as for Learned (see there), for a fair
+    speed comparison ("snapkv_batched").
     """
 
-    needs_attention = True
+    needs_attention = "recent"
 
-    def __init__(self, budget_tokens, window=32, kernel=7):
+    def __init__(self, budget_tokens, window=32, kernel=7, slack=0):
         self.budget = budget_tokens
         self.window = min(window, budget_tokens // 2)
         self.kernel = kernel
+        self.slack = min(slack, budget_tokens // 8)
 
     def __call__(self, cache, step):
         n = len(cache)
@@ -117,7 +123,7 @@ class SnapKV:
         votes = cache.recent_attention()[:older]
         votes = torch.nn.functional.max_pool1d(votes[None, None], self.kernel, stride=1,
                                                padding=self.kernel // 2)[0, 0]
-        chosen = torch.topk(votes, self.budget - self.window).indices.cpu()
+        chosen = torch.topk(votes, self.budget - self.slack - self.window).indices.cpu()
         cache.keep(torch.cat([chosen, torch.arange(older, n)]))
 
 
@@ -125,6 +131,9 @@ CHECKPOINT_DIR = pathlib.Path(__file__).resolve().parents[2] / "checkpoints" / D
 DEFAULT_CHECKPOINT = CHECKPOINT_DIR / "scorer.pt"
 LITE_CHECKPOINT = CHECKPOINT_DIR / "scorer_lite.pt"      # trained without attention features
 # lite scorers trained on real LongBench documents (train_policy.py --lite --data ...)
+# lite + SnapKV-style question votes, trained on question_first telemetry
+# (train_policy.py --lite --votes --data qfirst)
+QUESTION_CHECKPOINT = CHECKPOINT_DIR / "scorer_lite_votes_qfirst.pt"
 LITE_REAL_CHECKPOINTS = {"longbench": CHECKPOINT_DIR / "scorer_lite_longbench.pt",
                          "both": CHECKPOINT_DIR / "scorer_lite_both.pt"}
 
@@ -160,7 +169,7 @@ class Learned:
     """
 
     def __init__(self, budget_tokens, checkpoint=DEFAULT_CHECKPOINT, window=32, slack=0):
-        from kvevict.features import ATTENTION_FEATURES, FEATURE_NAMES
+        from kvevict.features import ATTENTION_FEATURES, FEATURE_NAMES, VOTE_FEATURES
         self.budget = budget_tokens
         self.window = min(window, budget_tokens // 4)
         self.slack = min(slack, budget_tokens // 8)
@@ -168,7 +177,10 @@ class Learned:
         self.model, ckpt, self.tokenizer = _load_scorer(str(checkpoint))
         self.pool = ckpt.get("pool", 1)
         used = {FEATURE_NAMES[i] for i in self.model.config["columns"]}
-        self.needs_attention = bool(used & set(ATTENTION_FEATURES))
+        used_attention = used & set(ATTENTION_FEATURES)
+        # votes only -> the cheap recent-only tracking; any other attention feature -> full tracking
+        self.needs_attention = ("recent" if used_attention and used_attention <= set(VOTE_FEATURES)
+                                else bool(used_attention))
 
     def scores(self, cache):
         from kvevict.features import token_features
@@ -195,11 +207,13 @@ POLICIES = {
     "streaming_llm": StreamingLLM,
     "h2o": H2O,
     "snapkv": SnapKV,
+    "snapkv_batched": lambda budget_tokens: SnapKV(budget_tokens, slack=32),
     "learned": Learned,
     "learned_lite": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT, slack=32),
     "learned_lite_unbatched": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT),
     "learned_lite_longbench": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_REAL_CHECKPOINTS["longbench"],
                                                             slack=32),
+    "learned_q": lambda budget_tokens: Learned(budget_tokens, checkpoint=QUESTION_CHECKPOINT, slack=32),
     "learned_lite_both": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_REAL_CHECKPOINTS["both"], slack=32),
 }
 
