@@ -63,15 +63,32 @@ PROMPTS.update({t: PROMPTS["2wikimqa"] for t in FRESH_TASKS})
 MAX_NEW_TOKENS.update({t: 32 for t in FRESH_TASKS})
 FRESH_MAX_TOKENS = 16000
 
+# EXTRA TRAINING tasks (Stage 14): real question-based documents used only to train
+# learned_q, never to test. Meeting transcripts (QMSum) and stories (NarrativeQA).
+EXTRA_TRAIN_TASKS = ("qmsum", "narrativeqa")
+PROMPTS.update({
+    "qmsum": ("You are given a meeting transcript and a query containing a question or instruction. Answer the "
+              "query in one or more sentences.\n\nTranscript:\n",
+              "\n\nNow, answer the query based on the above meeting transcript in one or more sentences.\n\n"
+              "Query: {input}\nAnswer:"),
+    "narrativeqa": ("You are given a story, which can be either a novel or a movie script, and a question. Answer "
+                    "the question as concisely as you can, using a single phrase if possible. Do not provide any "
+                    "explanation.\n\nStory: ",
+                    "\n\nNow, answer the question based on the story as concisely as you can, using a single "
+                    "phrase if possible. Do not provide any explanation.\n\nQuestion: {input}\n\nAnswer:"),
+})
+MAX_NEW_TOKENS.update({"qmsum": 512, "narrativeqa": 128})
+
 
 def download():
     """Extract LongBench's English QA files into data/longbench/ (once)."""
     from huggingface_hub import hf_hub_download
     DATA.mkdir(parents=True, exist_ok=True)
-    if all((DATA / f"{t}.jsonl").exists() for t in TASKS + FRESH_TASKS):
+    every = TASKS + FRESH_TASKS + EXTRA_TRAIN_TASKS
+    if all((DATA / f"{t}.jsonl").exists() for t in every):
         return
     with zipfile.ZipFile(hf_hub_download("THUDM/LongBench", "data.zip", repo_type="dataset")) as z:
-        for t in TASKS + FRESH_TASKS:
+        for t in every:
             (DATA / f"{t}.jsonl").write_bytes(z.read(f"data/{t}.jsonl"))
 
 
@@ -110,6 +127,18 @@ def fresh_split(tokenizer, part, max_tokens=FRESH_MAX_TOKENS):
             if len(tokenizer(ex["context"]).input_ids) <= max_tokens:
                 fit.append({**ex, "task": task})
         out += [ex for i, ex in enumerate(fit) if (i % 4 == 0) == (part == "dev")]
+    return out
+
+
+def extra_train_examples(tokenizer, max_tokens=FRESH_MAX_TOKENS):
+    """Every EXTRA_TRAIN_TASKS example whose document fits in max_tokens (training only)."""
+    download()
+    out = []
+    for task in EXTRA_TRAIN_TASKS:
+        for line in (DATA / f"{task}.jsonl").open():
+            ex = json.loads(line)
+            if len(tokenizer(ex["context"]).input_ids) <= max_tokens:
+                out.append({**ex, "task": task})
     return out
 
 

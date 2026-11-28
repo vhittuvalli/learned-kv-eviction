@@ -6,6 +6,9 @@ Writes three splits to data/telemetry/<model>/:
     qfirst_facts_train      generated fact documents, TRAIN templates
     qfirst_facts_heldout    generated fact documents, HELDOUT templates (offline report only)
     qfirst_longbench_train  real LongBench documents outside the test set
+    qfirst_extra_longbench_train  QMSum + NarrativeQA (training only; Stage 14)
+
+--splits picks which to (re)collect.
 
 Each has a `group` array: questions about the same document share a group, so
 train_policy.py never puts one document in both its fit and validation parts.
@@ -49,6 +52,12 @@ def longbench_examples(lm, n_test, max_tokens):
             yield (f"{task}-{hash(ex['context'])}", prompt, ex["answers"][0], None, {"task": task, "id": ex["_id"]})
 
 
+def extra_examples(lm, max_tokens):
+    for ex in longbench.extra_train_examples(lm.tokenizer, max_tokens):
+        prompt, _ = longbench.build_prompt(lm.tokenizer, ex)
+        yield (f"{ex['task']}-{hash(ex['context'])}", prompt, ex["answers"][0], None, {"task": ex["task"], "id": ex["_id"]})
+
+
 def save(name, examples, lm, out_dir):
     records, metas, groups, t0 = [], [], {}, time.time()
     for i, (group, prompt, answer, chars, meta) in enumerate(examples):
@@ -78,15 +87,24 @@ def main():
     p.add_argument("--n-test", type=int, default=40, help="LongBench test examples per task to EXCLUDE")
     p.add_argument("--max-tokens", type=int, default=8000)
     p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--splits", nargs="+", default=["facts_train", "facts_heldout", "longbench_train"],
+                   choices=["facts_train", "facts_heldout", "longbench_train", "extra_longbench_train"])
+    p.add_argument("--extra-max-tokens", type=int, default=16000)
     args = p.parse_args()
 
     lm = load_model(args.model)
     haystack = load_haystack()
     out_dir = ROOT / "data" / "telemetry" / args.model.split("/")[-1]
     out_dir.mkdir(parents=True, exist_ok=True)
-    save("qfirst_facts_train", fact_examples(lm, "train", args.train_docs, args.lengths, haystack), lm, out_dir)
-    save("qfirst_facts_heldout", fact_examples(lm, "heldout", args.heldout_docs, args.lengths, haystack), lm, out_dir)
-    save("qfirst_longbench_train", longbench_examples(lm, args.n_test, args.max_tokens), lm, out_dir)
+    if "facts_train" in args.splits:
+        save("qfirst_facts_train", fact_examples(lm, "train", args.train_docs, args.lengths, haystack), lm, out_dir)
+    if "facts_heldout" in args.splits:
+        save("qfirst_facts_heldout", fact_examples(lm, "heldout", args.heldout_docs, args.lengths, haystack),
+             lm, out_dir)
+    if "longbench_train" in args.splits:
+        save("qfirst_longbench_train", longbench_examples(lm, args.n_test, args.max_tokens), lm, out_dir)
+    if "extra_longbench_train" in args.splits:
+        save("qfirst_extra_longbench_train", extra_examples(lm, args.extra_max_tokens), lm, out_dir)
 
 
 if __name__ == "__main__":
