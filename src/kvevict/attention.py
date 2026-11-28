@@ -12,7 +12,10 @@ So we register our own attention function with Hugging Face. It:
        attention it received (summed over queries and heads).
 
 Those totals are stored on the cache (cache.add_attention), per layer, so they
-stay aligned with the tokens when the cache evicts.
+stay aligned with the tokens when the cache evicts. The same numbers are also
+stored per key/value head (summed over the query heads that share it), for
+policies that choose separately for every layer and head, as in the original
+SnapKV and H2O papers. That costs no extra attention computation.
 
 RECENT-ONLY mode (track(cache, recent_only=True)): only the newest
 RECENT_QUERIES queries' attention is computed. That is all SnapKV needs, and it
@@ -48,7 +51,7 @@ def track(cache, recent_only=False):
 RECENT_QUERIES = 32  # how many of the newest queries' attention rows to keep (used by SnapKV)
 
 
-def column_attention(query, key, scaling, chunk=CHUNK, n_recent=RECENT_QUERIES):
+def column_attention(query, key, scaling, chunk=CHUNK, n_recent=RECENT_QUERIES, per_head=False):
     """How much attention each key receives.
 
     query: (batch, q_heads, q_len, dim)   key: (batch, kv_heads, k_len, dim)
@@ -59,13 +62,17 @@ def column_attention(query, key, scaling, chunk=CHUNK, n_recent=RECENT_QUERIES):
         total:  (k_len,) attention summed over all queries and heads
         recent: (min(q_len, n_recent), k_len) attention from each of the last
                 n_recent queries, summed over heads
+    and, with per_head=True, the same per key/value head (summed over its query heads):
+        total_h:  (kv_heads, k_len)
+        recent_h: (min(q_len, n_recent), kv_heads, k_len)
     """
-    groups = query.shape[1] // key.shape[1]
+    kv_heads = key.shape[1]
+    groups = query.shape[1] // kv_heads
     key = key.repeat_interleave(groups, dim=1).float()
     q_len, k_len = query.shape[2], key.shape[2]
     offset = k_len - q_len
-    total = torch.zeros(k_len, device=query.device)
-    recent = []
+    total_h = torch.zeros(kv_heads, k_len, device=query.device)
+    recent_h = []
     k_idx = torch.arange(k_len, device=query.device)
     for s in range(0, q_len, chunk):
         q = query[:, :, s : s + chunk].float()
@@ -73,11 +80,15 @@ def column_attention(query, key, scaling, chunk=CHUNK, n_recent=RECENT_QUERIES):
         q_pos = offset + torch.arange(s, s + q.shape[2], device=query.device)
         scores = scores.masked_fill(k_idx[None, :] > q_pos[:, None], float("-inf"))
         probs = scores.softmax(dim=-1)
-        total += probs.sum(dim=(0, 1, 2))
+        probs = probs.view(probs.shape[0], kv_heads, groups, *probs.shape[2:])   # (b, kv, g, c, k)
+        total_h += probs.sum(dim=(0, 2, 3))
         first_recent = max(0, q_len - n_recent - s)                 # rows of this chunk in the recent window
         if first_recent < q.shape[2]:
-            recent.append(probs[:, :, first_recent:].sum(dim=(0, 1)))
-    return total, torch.cat(recent)
+            recent_h.append(probs[:, :, :, first_recent:].sum(dim=(0, 2)).transpose(0, 1))  # (r, kv, k)
+    recent_h = torch.cat(recent_h)
+    if per_head:
+        return total_h.sum(0), recent_h.sum(1), total_h, recent_h
+    return total_h.sum(0), recent_h.sum(1)
 
 
 def tracked_attention_forward(module, query, key, value, attention_mask, scaling=None, **kwargs):
@@ -86,8 +97,8 @@ def tracked_attention_forward(module, query, key, value, attention_mask, scaling
         scale = scaling if scaling is not None else query.shape[-1] ** -0.5
         if _recent_only:
             query = query[:, :, -RECENT_QUERIES:]       # causal offsets still line up: they count from the end
-        total, recent = column_attention(query, key, scale)
-        _active_cache.add_attention(module.layer_idx, total, recent)
+        total, recent, total_h, recent_h = column_attention(query, key, scale, per_head=True)
+        _active_cache.add_attention(module.layer_idx, total, recent, total_h, recent_h)
     return out
 
 

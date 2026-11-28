@@ -94,3 +94,15 @@ def test_recent_only_tracking_gives_the_same_snapkv_votes(lm, prompt):
                 out = lm.model(nxt, cache=cache, position_ids=pos, use_cache=True)
         votes.append(cache.recent_attention())
     assert torch.allclose(votes[0], votes[1], atol=1e-5)
+
+
+def test_per_head_attention_adds_up_to_the_shared_totals(lm, prompt):
+    from kvevict import attention
+    ids = lm.tokenizer(prompt, return_tensors="pt").input_ids.to(lm.device)
+    cache = EvictableCache()
+    with attention.track(cache):
+        lm.model(ids, cache=cache, use_cache=True)
+    for layer in cache.attn:
+        assert cache.attn_heads[layer].shape[0] == cache.layers[layer].keys.shape[1]
+        assert torch.allclose(cache.attn_heads[layer].sum(0), cache.attn[layer], atol=1e-3)
+        assert torch.allclose(cache.recent_heads[layer].sum(1), cache.recent_attn[layer], atol=1e-4)
