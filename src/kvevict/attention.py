@@ -33,6 +33,7 @@ from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
 IMPLEMENTATION = "kvevict_tracked"
 _active_cache = None
 _recent_only = False
+_captured = None   # layer -> query states, while inside capture()
 CHUNK = 512
 
 
@@ -46,6 +47,19 @@ def track(cache, recent_only=False):
         yield
     finally:
         _active_cache, _recent_only = previous
+
+
+@contextmanager
+def capture():
+    """Inside this block, every layer's (post-RoPE) queries are saved in the
+    yielded dict, layer -> (batch, q_heads, q_len, dim). Used by offloading to
+    score offloaded blocks against the question (offload.py)."""
+    global _captured
+    previous, _captured = _captured, {}
+    try:
+        yield _captured
+    finally:
+        _captured = previous
 
 
 RECENT_QUERIES = 32  # how many of the newest queries' attention rows to keep (used by SnapKV)
@@ -93,6 +107,8 @@ def column_attention(query, key, scaling, chunk=CHUNK, n_recent=RECENT_QUERIES, 
 
 def tracked_attention_forward(module, query, key, value, attention_mask, scaling=None, **kwargs):
     out = sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
+    if _captured is not None:
+        _captured[module.layer_idx] = query.detach()
     if _active_cache is not None:
         scale = scaling if scaling is not None else query.shape[-1] ** -0.5
         if _recent_only:

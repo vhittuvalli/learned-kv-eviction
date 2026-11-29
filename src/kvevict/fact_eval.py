@@ -15,6 +15,7 @@ import gc
 import torch
 
 from kvevict.generate import generate
+from kvevict.offload import offload_stats
 from kvevict.tasks import is_correct
 from kvevict.telemetry import _split_index
 
@@ -48,7 +49,7 @@ def evaluate(lm, docs, make_policy=None, max_new_tokens=40, progress=None, scena
                                   compress_before=split if scenario == "question_after" else None)
             records.append({"context_tokens": doc.context_tokens, "seed": doc.seed, "kind": fact.kind,
                             "answer": fact.answer, "output": out, "correct": is_correct(fact, out),
-                            "doc_tokens": split, "cache_tokens": len(cache)})
+                            "doc_tokens": split, "cache_tokens": len(cache), **offload_stats(cache)})
             del cache
             free_gpu_memory()
         if progress:

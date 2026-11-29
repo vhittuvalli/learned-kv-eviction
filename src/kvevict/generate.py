@@ -70,6 +70,9 @@ def generate(lm, prompt, max_new_tokens=50, policy=None, on_step=None, return_lo
                                     the policy compresses the cache (step=-1),
                                     then the rest. Used to ask the question
                                     AFTER compression, as in a long chat.
+                                    A policy with a `recall` method (offloading)
+                                    first peeks at the rest, then may bring
+                                    offloaded tokens back before reading it.
     Returns (text, cache) or, with return_logits=True, (text, cache, token_ids, logits).
     """
     ids = lm.tokenizer(prompt, return_tensors="pt").input_ids.to(lm.device)
@@ -87,6 +90,11 @@ def generate(lm, prompt, max_new_tokens=50, policy=None, on_step=None, return_lo
             if policy:
                 policy(cache, -1)                                            # compress before the rest
             pos = torch.arange(cache.next_position, cache.next_position + rest.shape[1], device=lm.device)
+            if hasattr(policy, "recall"):                                    # offloading (offload.py)
+                with attention.track(None), attention.capture() as queries:  # peek at the question
+                    lm.model(rest, cache=cache, position_ids=pos[None], use_cache=True)
+                cache.truncate(rest.shape[1])                                # ...and undo reading it
+                policy.recall(cache, queries, n_question=rest.shape[1], max_new=max_new_tokens)
             out = lm.model(rest, cache=cache, position_ids=pos[None], use_cache=True)  # prefill, part 2
             joined = torch.cat([out1.logits[:, -1:], out.logits], dim=1)     # predictions for rest's tokens
             record_tokens(cache, rest, prefill_surprisal(joined, torch.cat([part1[:, -1:], rest], dim=1))[1:])
