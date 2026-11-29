@@ -14,6 +14,12 @@ The GPU must not be busy with anything else while this runs.
 
 With --scenario question_first the question is read before compressing.
 
+Offloading policies (*_offload) also report recall_ms (scoring the offloaded
+blocks and copying the best back), the bytes moved each way, and cpu_mb (what
+is left in CPU memory). On a CUDA GPU, peak_gpu_mb is the most GPU memory used.
+Run this on a machine with a separate GPU for real transfer costs: on Apple
+Silicon the CPU and GPU share memory, so "offloading" moves nothing.
+
 Usage: .venv/bin/python scripts/measure_overhead.py
 Saves results/overhead/<model>/overhead.json (overhead_question_first.json)
 """
@@ -30,6 +36,7 @@ from kvevict.fact_eval import SCENARIOS, SEED_OFFSET, free_gpu_memory
 from kvevict.generate import generate
 from kvevict.model import DEFAULT_MODEL, load_model
 from kvevict.needle import load_haystack
+from kvevict.offload import offload_stats
 from kvevict.policies import POLICIES, policy_factory
 from kvevict.tasks import make_document
 from kvevict.telemetry import _split_index
@@ -51,6 +58,8 @@ class Timed:
     def __init__(self, policy, lm):
         self.policy, self.lm, self.seconds = policy, lm, 0.0
         self.needs_attention = getattr(policy, "needs_attention", False)
+        if hasattr(policy, "recall"):            # offloading: let the generation loop find it
+            self.recall = policy.recall
 
     def __call__(self, cache, step):
         sync(self.lm)
@@ -68,12 +77,15 @@ def measure(lm, prompt, split, make, new_tokens, scenario="question_after"):
         sync(lm)
         stamps.append(time.perf_counter())
 
+    if lm.device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
     sync(lm)
     t0 = time.perf_counter()
     _, cache = generate(lm, prompt, new_tokens, policy=policy, on_step=on_step,
                          compress_before=split if scenario == "question_after" else None)
     gaps = [b - a for a, b in zip(stamps, stamps[1:])]
     size_mb, n_cached = cache_bytes(cache) / 2**20, len(cache)
+    off = offload_stats(cache)
     del cache
     free_gpu_memory()
     return {
@@ -83,6 +95,11 @@ def measure(lm, prompt, split, make, new_tokens, scenario="question_after"):
         "new_tokens": len(stamps),
         "cache_mb": size_mb,
         "cache_tokens": n_cached,
+        "peak_gpu_mb": torch.cuda.max_memory_allocated() / 2**20 if lm.device == "cuda" else float("nan"),
+        "recall_ms": off.get("recall_ms", 0.0),
+        "mb_to_cpu": off.get("bytes_out", 0) / 2**20,
+        "mb_from_cpu": off.get("bytes_in", 0) / 2**20,
+        "cpu_mb": (off.get("bytes_out", 0) - off.get("bytes_in", 0)) / 2**20,
     }
 
 
@@ -96,13 +113,15 @@ def main():
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--scenario", default="question_after", choices=SCENARIOS)
+    p.add_argument("--out", help="file name under results/overhead/<model>/ (default: by scenario)")
     args = p.parse_args()
 
     lm = load_model(args.model)
     haystack = load_haystack()
     results = []
     print(f"budget {args.budget:.0%}, {args.new_tokens} new tokens, median of {args.repeats}\n")
-    print(f"  {'policy':14s} {'tokens':>6s} {'prefill ms':>10s} {'policy ms':>9s} {'decode ms/tok':>13s} {'cache MB':>8s}")
+    print(f"  {'policy':22s} {'tokens':>6s} {'prefill ms':>10s} {'policy ms':>9s} {'decode ms/tok':>13s} {'cache MB':>8s}"
+          f" {'recall ms':>9s} {'CPU MB':>7s} {'peak GPU MB':>11s}")
     for n in args.lengths:
         doc = make_document(lm.tokenizer, "heldout", n, SEED_OFFSET, haystack)
         msgs = [{"role": "user", "content": f"{doc.document}\n\n{QUESTION}"}]
@@ -116,12 +135,13 @@ def main():
             for k in runs[0]:
                 row[k] = statistics.median(r[k] for r in runs)
             results.append(row)
-            print(f"  {name:14s} {n:>6d} {row['prefill_ms']:>10.0f} {row['policy_ms']:>9.1f} "
-                  f"{row['decode_ms']:>13.1f} {row['cache_mb']:>8.1f}", flush=True)
+            print(f"  {name:22s} {n:>6d} {row['prefill_ms']:>10.0f} {row['policy_ms']:>9.1f} "
+                  f"{row['decode_ms']:>13.1f} {row['cache_mb']:>8.1f} {row['recall_ms']:>9.1f} {row['cpu_mb']:>7.1f}"
+                  f" {row['peak_gpu_mb']:>11.0f}", flush=True)
 
     out = ROOT / "results" / "overhead" / args.model.split("/")[-1]
     out.mkdir(parents=True, exist_ok=True)
-    name = "overhead.json" if args.scenario == "question_after" else f"overhead_{args.scenario}.json"
+    name = args.out or ("overhead.json" if args.scenario == "question_after" else f"overhead_{args.scenario}.json")
     (out / name).write_text(json.dumps({"settings": vars(args), "results": results}, indent=1))
     print(f"\nsaved {(out / name).relative_to(ROOT)}")
 
