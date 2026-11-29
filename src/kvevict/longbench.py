@@ -29,6 +29,7 @@ import torch
 
 from kvevict.fact_eval import free_gpu_memory
 from kvevict.generate import generate
+from kvevict.offload import offload_stats
 
 DATA = pathlib.Path(__file__).resolve().parents[2] / "data" / "longbench"
 TASKS = ("qasper", "multifieldqa_en", "2wikimqa")
@@ -248,7 +249,8 @@ def evaluate(lm, examples, make_policy=None, progress=None, scenario="question_a
         out, cache = generate(lm, prompt, MAX_NEW_TOKENS[ex["task"]], policy=policy,
                               compress_before=split if scenario == "question_after" else None)
         records.append({"task": ex["task"], "id": ex["_id"], "doc_tokens": split, "cache_tokens": len(cache),
-                        "answers": ex["answers"], "output": out.strip(), "f1": score(out, ex["answers"])})
+                        "answers": ex["answers"], "output": out.strip(), "f1": score(out, ex["answers"]),
+                        **offload_stats(cache)})
         del cache
         free_gpu_memory()
         if progress:

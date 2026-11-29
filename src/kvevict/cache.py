@@ -42,6 +42,7 @@ class EvictableCache(DynamicCache):
         self.attn_heads = {}    # layer -> (kv_heads, n_cached) total attention, per key/value head
         self.recent_heads = {}  # layer -> (n_recent, kv_heads, n_cached), per key/value head
         self.head_positions = None  # (layers, kv_heads, n_cached) after keep_per_head
+        self.offload = None         # an OffloadStore when evicted tokens go to CPU memory (offload.py)
 
     # Called by the model once per layer on every forward pass.
     def update(self, key_states, value_states, layer_idx, *args, **kwargs):
@@ -59,8 +60,18 @@ class EvictableCache(DynamicCache):
         return len(self.positions)
 
     def keep(self, indices):
-        """Keep only the cached tokens at these indices (0 = oldest in cache), in every layer."""
+        """Keep only the cached tokens at these indices (0 = oldest in cache), in every layer.
+        With offloading on (self.offload, see offload.py) the others go to CPU memory."""
         idx = torch.as_tensor(indices, dtype=torch.long).sort().values
+        if self.offload is not None:
+            drop = torch.ones(len(self.positions), dtype=torch.bool)
+            drop[idx] = False
+            self.offload.add(self, torch.nonzero(drop).flatten())
+        self.n_evicted += len(self.positions) - len(idx)
+        self._select(idx)
+
+    def _select(self, idx):
+        """Reorder / subset every per-token record to the cache indices `idx` (any order)."""
         for layer in self.layers:
             dev_idx = idx.to(layer.keys.device)
             layer.keys = layer.keys.index_select(-2, dev_idx)
@@ -77,8 +88,52 @@ class EvictableCache(DynamicCache):
             self.token_data[name] = values[idx]
         if self.head_positions is not None:
             self.head_positions = self.head_positions[..., idx]
-        self.n_evicted += len(self.positions) - len(idx)
         self.positions = self.positions[idx]
+
+    def truncate(self, n):
+        """Forget the newest n tokens (undo reading them); used after peeking at the question."""
+        keep = len(self.positions) - n
+        idx = torch.arange(keep)
+        for layer_idx, scores in self.attn.items():       # records may lag behind (no tracking during the peek)
+            self.attn[layer_idx] = scores[:keep]
+        for layer_idx, rows in self.recent_attn.items():
+            self.recent_attn[layer_idx] = rows[:, :keep]
+        for layer_idx, scores in self.attn_heads.items():
+            self.attn_heads[layer_idx] = scores[:, :keep]
+        for layer_idx, rows in self.recent_heads.items():
+            self.recent_heads[layer_idx] = rows[..., :keep]
+        for name, values in self.token_data.items():
+            self.token_data[name] = values[:keep]
+        for layer in self.layers:
+            layer.keys = layer.keys[..., :keep, :]
+            layer.values = layer.values[..., :keep, :]
+        if self.head_positions is not None:
+            self.head_positions = self.head_positions[..., :keep]
+        self.positions = self.positions[idx]
+        self.next_position -= n
+
+    def restore(self, keys, values, positions, token_data, attn, attn_heads):
+        """Put offloaded tokens back (keys/values: layer -> (kv_heads, m, dim) on the cache's
+        device), then re-sort everything by original position."""
+        assert self.head_positions is None, "offloading is not supported with per-head eviction"
+        n, m = len(self.positions), len(positions)
+        for layer, k, v in zip(self.layers, keys, values):
+            layer.keys = torch.cat([layer.keys, k[None].to(layer.keys.dtype)], dim=-2)
+            layer.values = torch.cat([layer.values, v[None].to(layer.values.dtype)], dim=-2)
+        for layer_idx, scores in self.attn.items():
+            scores = torch.nn.functional.pad(scores, (0, n - len(scores)))
+            self.attn[layer_idx] = torch.cat([scores, attn[layer_idx].to(scores.device)])
+        for layer_idx, scores in self.attn_heads.items():
+            scores = torch.nn.functional.pad(scores, (0, n - scores.shape[-1]))
+            self.attn_heads[layer_idx] = torch.cat([scores, attn_heads[layer_idx].to(scores.device)], dim=-1)
+        for layer_idx, rows in self.recent_attn.items():   # recalled tokens: no recent votes
+            self.recent_attn[layer_idx] = torch.nn.functional.pad(rows, (0, n + m - rows.shape[-1]))
+        for layer_idx, rows in self.recent_heads.items():
+            self.recent_heads[layer_idx] = torch.nn.functional.pad(rows, (0, n + m - rows.shape[-1]))
+        for name, values in self.token_data.items():
+            self.token_data[name] = torch.cat([values, token_data[name].to(values.dtype)])
+        self.positions = torch.cat([self.positions, positions])
+        self._select(torch.argsort(self.positions))
 
     def keep_per_head(self, indices):
         """Every layer and key/value head keeps its own tokens.

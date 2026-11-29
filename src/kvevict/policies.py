@@ -19,6 +19,7 @@ import pathlib
 import torch
 
 from kvevict.model import DEFAULT_MODEL
+from kvevict.offload import Offload
 
 
 def full_cache(budget_tokens):
@@ -378,6 +379,14 @@ POLICIES = {
     "learned_lite_recent50": lambda budget_tokens: Learned(budget_tokens, checkpoint=LITE_CHECKPOINT, slack=32,
                                                            recent_share=0.5),
 }
+
+
+# Stage 15: the same policies with offloading -- evicted tokens go to CPU memory and
+# the best blocks come back when the question arrives (offload.py). Half the budget
+# is kept by the policy, half is filled by recall.
+OFFLOAD_BASES = ("streaming_llm", "h2o", "snapkv", "learned_lite", "learned_lite_recent50", "learned_q")
+POLICIES.update({f"{n}_offload": (lambda n: lambda budget_tokens: Offload(POLICIES[n], budget_tokens))(n)
+                 for n in OFFLOAD_BASES})
 
 
 def policy_factory(name, budget_fraction):
