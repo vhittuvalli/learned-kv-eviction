@@ -94,7 +94,7 @@ def generate(lm, prompt, max_new_tokens=50, policy=None, on_step=None, return_lo
                 with attention.track(None), attention.capture() as queries:  # peek at the question
                     lm.model(rest, cache=cache, position_ids=pos[None], use_cache=True)
                 cache.truncate(rest.shape[1])                                # ...and undo reading it
-                policy.recall(cache, queries, n_new=rest.shape[1] + max_new_tokens)
+                policy.recall(cache, queries, n_question=rest.shape[1], max_new=max_new_tokens)
             out = lm.model(rest, cache=cache, position_ids=pos[None], use_cache=True)  # prefill, part 2
             joined = torch.cat([out1.logits[:, -1:], out.logits], dim=1)     # predictions for rest's tokens
             record_tokens(cache, rest, prefill_surprisal(joined, torch.cat([part1[:, -1:], rest], dim=1))[1:])

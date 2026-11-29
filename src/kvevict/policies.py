@@ -387,6 +387,9 @@ POLICIES = {
 OFFLOAD_BASES = ("streaming_llm", "h2o", "snapkv", "learned_lite", "learned_lite_recent50", "learned_q")
 POLICIES.update({f"{n}_offload": (lambda n: lambda budget_tokens: Offload(POLICIES[n], budget_tokens))(n)
                  for n in OFFLOAD_BASES})
+# recall gets only a quarter of the budget; the policy keeps the other 75%
+POLICIES.update({f"{n}_offload25": (lambda n: lambda budget_tokens: Offload(POLICIES[n], budget_tokens, share=0.25))(n)
+                 for n in ("streaming_llm", "learned_lite")})
 
 
 def policy_factory(name, budget_fraction):

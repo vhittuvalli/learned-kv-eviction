@@ -158,8 +158,9 @@ class Offload:
 
     The base policy compresses the document to (1 - share) of the budget; the
     rest of the budget is filled with recalled blocks once the question is
-    known. Room is left for the question and the answer, so the cache never
-    holds more than `budget` tokens (the same hard cap as without offloading).
+    known. Room is left for the question and the start of the answer; the
+    cache never holds more than `budget` tokens (the same hard cap as without
+    offloading).
     Recall only happens when the question comes after compression
     (question_after); with nothing to recall this is just the base policy at a
     smaller budget.
@@ -179,11 +180,15 @@ class Offload:
             return
         self.base(cache, step)
 
-    def recall(self, cache, queries, n_new):
+    def recall(self, cache, queries, n_question, max_new):
         """Called by the generation loop once the question has been peeked at.
-        n_new: tokens still to come (question + longest answer)."""
+
+        Room is left for the question plus a little of the answer (at most 1/8 of
+        the budget); a longer answer makes the base policy evict as usual, so the
+        cache still never holds more than `budget` tokens."""
+        reserve = n_question + min(max_new, max(1, self.budget // 8))
         if cache.offload is not None:
-            cache.offload.recall(cache, queries, self.budget - len(cache) - n_new)
+            cache.offload.recall(cache, queries, self.budget - len(cache) - reserve)
         self.recalled = True
         self.base.budget = self.budget       # from now on the base policy only enforces the full cap
 
