@@ -55,3 +55,66 @@ def test_snapkv_keeps_what_the_window_looks_at_plus_neighbors():
     kept = cache.positions.tolist()
     assert kept[-8:] == list(range(32, 40))            # observation window
     assert {7, 8, 9, 10, 11, 12, 13} <= set(kept[:8])  # token 10 and its neighbors (pool width 7)
+
+
+def test_hybrid_pick_splits_the_budget_between_votes_and_scores():
+    from kvevict.policies import hybrid_pick
+    votes = torch.zeros(30)
+    votes[5] = 10.0                                  # SnapKV wants token 5 and its neighbors
+    scores = torch.zeros(30)
+    scores[[20, 22, 24, 26]] = torch.tensor([4.0, 3.0, 2.0, 1.0])
+    picked = hybrid_pick(votes, scores, k=6, k_snap=3, kernel=3).tolist()
+    assert len(picked) == len(set(picked)) == 6
+    assert set(picked[:3]) == {4, 5, 6}              # pooled votes: 5 and its 1-neighbors
+    assert set(picked[3:]) == {20, 22, 24}           # best learned scores among the rest
+
+
+def test_hybrid_pick_extremes_are_pure_snapkv_or_pure_learned():
+    from kvevict.policies import hybrid_pick
+    votes, scores = torch.rand(50), torch.rand(50)
+    pooled = torch.nn.functional.max_pool1d(votes[None, None], 7, stride=1, padding=3)[0, 0]
+    assert set(hybrid_pick(votes, scores, 10, 10).tolist()) == set(torch.topk(pooled, 10).indices.tolist())
+    assert set(hybrid_pick(votes, scores, 10, 0).tolist()) == set(torch.topk(scores, 10).indices.tolist())
+
+
+def test_sentence_ids_split_at_ends_and_cap_long_sentences():
+    from kvevict.policies import sentence_ids
+    ends = torch.tensor([0, 0, 1, 0, 1, 0, 0, 0, 0, 0], dtype=torch.bool)
+    assert sentence_ids(ends, max_len=64).tolist() == [0, 0, 0, 1, 1, 2, 2, 2, 2, 2]
+    assert sentence_ids(ends, max_len=3).tolist() == [0, 0, 0, 1, 1, 2, 2, 2, 3, 3]
+
+
+def test_sentence_scores_keep_whole_sentences_first():
+    from kvevict.policies import sentence_scores
+    sid = torch.tensor([0, 0, 0, 1, 1, 1, 2, 2])
+    scores = torch.tensor([0.0, 9.0, 0.0, 1.0, 2.0, 1.0, 0.5, 0.4])
+    top = set(torch.topk(sentence_scores(scores, sid), 4).indices.tolist())
+    assert {0, 1, 2} <= top and 4 in top           # sentence 0 whole, then the best of sentence 1
+
+
+def test_snapkv_heads_lets_every_head_keep_its_own_tokens():
+    from kvevict.policies import SnapKVHeads
+    cache = fake_cache(40)
+    for layer in range(2):
+        heads = torch.zeros(4, 2, 40)
+        heads[:, 0, 0:8] = 5.0                     # head 0 looks at tokens 0-7, head 1 at 20-27
+        heads[:, 1, 20:28] = 5.0
+        cache.add_attention(layer, torch.zeros(40), recent_rows=heads.sum(1), recent_heads=heads)
+    SnapKVHeads(16, window=8, kernel=1)(cache, 0)
+    assert len(cache) == 16
+    for layer in range(2):
+        kept0, kept1 = cache.head_positions[layer].tolist()
+        assert kept0 == list(range(0, 8)) + list(range(32, 40))
+        assert kept1 == list(range(20, 28)) + list(range(32, 40))
+
+
+def test_h2o_heads_keeps_each_heads_heavy_hitters():
+    from kvevict.policies import H2OHeads
+    cache = fake_cache(20)
+    for layer in range(2):
+        heads = torch.zeros(2, 20)
+        heads[0, 3], heads[1, 9] = 10.0, 10.0
+        cache.add_attention(layer, heads.sum(0), received_heads=heads)
+    H2OHeads(8, recent_fraction=0.5)(cache, 0)
+    assert 3 in cache.head_positions[0, 0].tolist() and 9 in cache.head_positions[0, 1].tolist()
+    assert cache.head_positions[0, 0, -4:].tolist() == list(range(16, 20))

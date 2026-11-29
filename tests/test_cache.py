@@ -6,6 +6,8 @@ Uses float32 so that even tiny numerical differences would show up.
 """
 import pytest
 import torch
+
+from kvevict.cache import EvictableCache
 from transformers import DynamicCache
 
 from kvevict.generate import chat_prompt, generate
@@ -142,3 +144,37 @@ def test_positions_are_tracked(lm, prompt):
     assert cache.positions[:3].tolist() == [3, 4, 5]
     assert cache.next_position == n_prompt + 4   # prompt + 4 decoded tokens fed back in
     assert len(cache) == cache.next_position - 3
+
+
+def test_keep_per_head_gathers_each_heads_own_columns():
+    cache = EvictableCache()
+    for layer in range(2):
+        k = torch.arange(2 * 6, dtype=torch.float).view(1, 2, 6, 1).expand(1, 2, 6, 3).clone() + 100 * layer
+        cache.update(k, k.clone(), layer)
+        cache.add_attention(layer, torch.zeros(6), received_heads=torch.arange(12.0).view(2, 6))
+    idx = torch.tensor([[[5, 0, 2], [1, 3, 4]], [[0, 1, 2], [3, 4, 5]]])   # (layers, heads, k), unsorted ok
+    cache.keep_per_head(idx)
+    assert len(cache) == 3 and cache.n_evicted == 3
+    assert cache.layers[0].keys[0, 0, :, 0].tolist() == [0, 2, 5]           # head 0 of layer 0
+    assert cache.layers[0].keys[0, 1, :, 0].tolist() == [7, 9, 10]          # head 1: columns 1, 3, 4
+    assert cache.layers[1].keys[0, 1, :, 0].tolist() == [109, 110, 111]
+    assert cache.head_positions[0].tolist() == [[0, 2, 5], [1, 3, 4]]
+    assert cache.attn_heads[0].tolist() == [[0, 2, 5], [7, 9, 10]]
+    cache.update(torch.zeros(1, 2, 1, 3), torch.zeros(1, 2, 1, 3), 0)       # a new token reaches every head
+    assert cache.head_positions[1].tolist() == [[0, 1, 2, 6], [3, 4, 5, 6]]
+
+
+def test_keep_per_head_with_the_same_choice_everywhere_equals_keep(lm, prompt):
+    ids = lm.tokenizer(prompt, return_tensors="pt").input_ids.to(lm.device)
+    keep = torch.tensor([0, 1, 2, 3] + list(range(ids.shape[1] // 2, ids.shape[1] - 1)))
+    outs = []
+    for per_head in (False, True):
+        cache = EvictableCache()
+        lm.model(ids[:, :-1], cache=cache, use_cache=True)
+        if per_head:
+            cache.keep_per_head(keep.expand(len(cache.layers), cache.layers[0].keys.shape[1], -1))
+        else:
+            cache.keep(keep)
+        pos = torch.tensor([[cache.next_position]], device=lm.device)
+        outs.append(lm.model(ids[:, -1:], cache=cache, position_ids=pos, use_cache=True).logits.float())
+    assert torch.allclose(outs[0], outs[1], atol=1e-4)

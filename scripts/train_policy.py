@@ -20,6 +20,7 @@ Real documents have no planted facts, so on them validation uses attention
 recall (offline.attention_recall); with both, the two scores are averaged.
     qfirst     question_first telemetry (collect_qfirst_telemetry.py): fact + real
                documents, features computed after the question was read
+    qfirst_more  qfirst + QMSum and NarrativeQA documents (Stage 14: more real data)
 Non-default data adds a suffix: scorer_lite_both.pt etc.
 
 --votes keeps the two SnapKV-style vote features (attention from the newest 32
@@ -76,7 +77,8 @@ def validation_score(d, score):
 def load_training(data):
     """Training arrays for --data; real-document ids are listed in "real_docs"."""
     parts = {"facts": ["train"], "longbench": ["longbench_train"], "both": ["train", "longbench_train"],
-             "qfirst": ["qfirst_facts_train", "qfirst_longbench_train"]}[data]
+             "qfirst": ["qfirst_facts_train", "qfirst_longbench_train"],
+             "qfirst_more": ["qfirst_facts_train", "qfirst_longbench_train", "qfirst_extra_longbench_train"]}[data]
     arrays, names, offset, group_offset, real = [], None, 0, 0, []
     for split in parts:
         d, names = load_split(split)
@@ -94,7 +96,7 @@ def load_training(data):
     return out, names
 
 
-HELDOUT = {"qfirst": "qfirst_facts_heldout"}      # default: "heldout"
+HELDOUT = {"qfirst": "qfirst_facts_heldout", "qfirst_more": "qfirst_facts_heldout"}      # default: "heldout"
 
 
 def fmt(s):
@@ -104,7 +106,7 @@ def fmt(s):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--lite", action="store_true", help="train without attention features")
-    p.add_argument("--data", default="facts", choices=["facts", "longbench", "both", "qfirst"])
+    p.add_argument("--data", default="facts", choices=["facts", "longbench", "both", "qfirst", "qfirst_more"])
     p.add_argument("--votes", action="store_true", help="with --lite: keep the SnapKV-style vote features")
     p.add_argument("--budgets", type=float, nargs="+", default=BUDGETS, help="budgets used for model selection")
     args = p.parse_args()

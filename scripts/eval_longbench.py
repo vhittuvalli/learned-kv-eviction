@@ -7,7 +7,8 @@ average over all examples, with a 95% bootstrap confidence interval.
 Usage:
     .venv/bin/python scripts/eval_longbench.py --policies full learned_lite snapkv --budgets 0.25 0.1
 Saves results/longbench/<model>/<policy>_b<budget>.json
-(results/longbench/<model>/question_first/... with --scenario question_first)
+(results/longbench/<model>/question_first/... with --scenario question_first;
+ results/longbench/<model>/fresh_<dev|test>/<scenario>/... with --fresh dev|test)
 """
 import argparse
 import json
@@ -39,12 +40,19 @@ def main():
     p.add_argument("--max-tokens", type=int, default=8000, help="skip documents longer than this")
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--scenario", default="question_after", choices=longbench.SCENARIOS)
+    p.add_argument("--fresh", choices=["dev", "test"], help="use the fresh tasks (hotpotqa, musique, <=16k tokens) "
+                   "instead of --tasks; dev for tuning, test once at the end")
     args = p.parse_args()
 
     lm = load_model(args.model)
-    examples = [ex for t in args.tasks for ex in longbench.load_examples(lm.tokenizer, t, args.per_task,
-                                                                          args.max_tokens)]
     out_dir = ROOT / "results" / "longbench" / args.model.split("/")[-1]
+    if args.fresh:
+        examples = longbench.fresh_split(lm.tokenizer, args.fresh)
+        args.tasks = list(longbench.FRESH_TASKS)
+        out_dir = out_dir / f"fresh_{args.fresh}"
+    else:
+        examples = [ex for t in args.tasks for ex in longbench.load_examples(lm.tokenizer, t, args.per_task,
+                                                                              args.max_tokens)]
     if args.scenario != "question_after":
         out_dir = out_dir / args.scenario
     out_dir.mkdir(parents=True, exist_ok=True)
